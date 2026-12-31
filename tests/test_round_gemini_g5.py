@@ -98,11 +98,26 @@ def test_notepad_uia_set_text_and_expect_on_real_notepad():
             win32gui.EnumWindows(cb, None)
             if found:
                 hwnd = found[0]
-                # Show without activating (SW_SHOWMINNOACTIVE = 7 -> minimized, then UIA works? If minimized UIA Document still exists!)
-                win32gui.ShowWindow(hwnd, 7)
-                time.sleep(0.8)
                 break
         assert hwnd is not None, "test notepad window not found"
+
+        # Show WITHOUT activating (SW_SHOWNOACTIVATE=4), NOT minimized: on headless/non-interactive Windows
+        # runners UIA virtualizes child controls of minimized UWP Notepad so Document may never be materialized.
+        # SW_SHOWNOACTIVATE keeps the window visible to UIA while not stealing foreground focus.
+        win32gui.ShowWindow(hwnd, 4)
+        editor_ready = False
+        for _ in range(20):
+            try:
+                from bgwin_mcp.core import uia_list_controls
+                ctrls = uia_list_controls(hwnd, max_items=80)
+                if any(c.get("type") in ("Edit", "Document") for c in ctrls if isinstance(c, dict)):
+                    editor_ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.3)
+        if not editor_ready:
+            pytest.skip("Notepad UIA editor (Edit/Document) not materialized in this non-interactive runner session")
 
         from bgwin_mcp import BackgroundDesktop
         d = BackgroundDesktop(allow_foreground=False)
