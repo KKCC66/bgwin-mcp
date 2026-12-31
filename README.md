@@ -224,6 +224,17 @@ Being explicit so you pick the right tool for your job:
 
 ## Changelog
 
+### 0.3.0
+- **Complete built-in CDP browser stack (replaces Playwright extension bridges when CDP is reachable):** 6 browser tools (`browser_list_tabs`, `browser_new_tab`, `browser_launch_browser`, `browser_snapshot`, `browser_act`, `browser_eval`).
+  - Snapshot refs (`e1`, `e2`, ...) with password redaction; trusted `isTrusted=true` mouse/keyboard/text input via CDP `Input` domain + focus emulation (works in hidden tabs AND truly minimized browser windows without un-minimizing or focusing them).
+  - React-safe fill, `<select>` selection with trusted `input`/`change`, keyboard chords, hover, file upload via `DOM.setFileInputFiles` (never opens OS file dialogs), `expect_text` / `expect_url_contains` checks.
+  - `browser_launch_browser` defaults to `headless=True` (no window, zero focus impact); exception/timeout cleanup kills the entire browser process tree.
+- **Strict background mode (`strict_background=True` by default)** on native `act()`/`run()`: blocks `uia_invoke`/`BM_CLICK`/physical input; blocks window-message actions on browser HWNDs and routes to CDP tools; focus tracking normalized by top-level window root (`GetAncestor GA_ROOT`).
+- **Native UIA text reader fixed for pywinauto 0.6.9:** `read_uia_control_text` (ValuePattern → TextPattern → WM_GETTEXT) fixes Win11 Notepad `Document` reads that previously returned `None` via non-existent `get_value()`. `set_text` prefers `WM_SETTEXT` for native-HWND controls (zero focus transfer).
+- Fixes `cls_filter` `NameError` in `uia_find` fallback; 57 automated tests passing.
+
+### 0.2.3
+
 ### 0.2.3
 - First release published to PyPI (`pip install bgwin-mcp`), via GitHub Actions OIDC Trusted Publishing.
 - Includes all fixes from 0.2.2.
