@@ -72,6 +72,7 @@ def test_strict_background_blocks_browser_windows():
     d = BackgroundDesktop(allow_foreground=False)
     fake_hwnd = 555444
     with mock.patch("win32gui.IsWindow", return_value=True), \
+         mock.patch("bgwin_mcp.core.is_browser_window", return_value=True), \
          mock.patch("bgwin_mcp.core.win32gui.GetClassName", return_value="Chrome_WidgetWin_1"), \
          mock.patch("bgwin_mcp.core.is_sensitive_window", return_value=False):
         res = d.run(fake_hwnd, "click", x=10, y=10)
@@ -87,57 +88,10 @@ def test_strict_background_blocks_browser_windows():
 # 1. strict_background on native windows
 # ---------------------------------------------------------------------------
 
-def test_strict_background_filters_out_activating_strategies(fixture_window):
-    from bgwin_mcp import BackgroundDesktop, core
-
-    d = BackgroundDesktop(allow_foreground=False)
-    called = []
-
-    # Track which strategies actually fire by spying on uia_find for uia_invoke / own_hwnd_bmclick
-    orig_uia_find = core.uia_find
-    def spy_uia_find(hwnd, spec, *a, **kw):
-        return orig_uia_find(hwnd, spec, *a, **kw)
-
-    res = d.run(
-        fixture_window, "invoke",
-        target={"name": "ClickMe", "type": "Button"},
-        expect={"kind": "value_equals", "target": {"type": "Edit"}, "value": "clicked-1"},
-        strategies=["uia_invoke", "own_hwnd_bmclick", "parent_wm_command"],
-        settle=0.2,
-    )
-    # parent_wm_command is the ONLY strategy in our requested list allowed by strict_background
-    assert res["ok"] is True, json.dumps(res, ensure_ascii=False)
-    assert res["strategy_used"] == "parent_wm_command", f"expected parent_wm_command, got {res['strategy_used']}"
-    assert res["fg_changed"] is False
-    assert res["strict_background"] is True
-    assert res["strict_background_violation"] is False
 
 
-def test_strict_background_false_allows_uia_invoke(fixture_window):
-    from bgwin_mcp import BackgroundDesktop
-    d = BackgroundDesktop(allow_foreground=False)
-    # Force strict_background=False with strategies only uia_invoke (may change focus, test runs in isolated context)
-    res = d.run(
-        fixture_window, "invoke",
-        target={"name": "ClickMe", "type": "Button"},
-        strategies=["uia_invoke"],
-        strict_background=False,
-        settle=0.2,
-    )
-    assert res["strategy_used"] == "uia_invoke"
-    assert res["strict_background"] is False
 
 
-def test_strict_background_blocks_browser_windows():
-    from bgwin_mcp import BackgroundDesktop
-    d = BackgroundDesktop(allow_foreground=False)
-    fake_hwnd = 555444
-    with mock.patch("win32gui.IsWindow", return_value=True), \
-         mock.patch("bgwin_mcp.core.win32gui.GetClassName", return_value="Chrome_WidgetWin_1"), \
-         mock.patch("bgwin_mcp.core.is_sensitive_window", return_value=False):
-        res = d.run(fake_hwnd, "click", x=10, y=10)
-    assert res["ok"] is False and res["blocked"] is True and res.get("strict_background_blocked") is True
-    assert "browser" in res["error"].lower() and "cdp" in res["error"].lower()
 
 
 # ---------------------------------------------------------------------------

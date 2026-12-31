@@ -254,6 +254,25 @@ def resolve_target(hwnd: int, spec: Any = "main"):
 
 
 BROWSER_WINDOW_CLASSES = ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0", "MozillaWindowClass")
+# Real browser executables (NOT Electron apps like Claude/DeepSeek Harness/Antigravity which share Chrome_WidgetWin_1!)
+BROWSER_EXE_NAMES = {
+    "msedge.exe", "chrome.exe", "chromium.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vivaldi.exe", "360chrome.exe", "360se.exe", "qqbrowser.exe", "sogouexplorer.exe",
+    "arc.exe", "zen.exe", "thorium.exe", "waterfox.exe", "librewolf.exe",
+}
+
+
+def is_browser_window(hwnd: int) -> bool:
+    """Return True ONLY for real browser executables (by process image name), not Electron apps.
+    Falls back to class name ONLY when exe name cannot be determined AND class is MozillaWindowClass."""
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        exe = process_name(pid).lower()
+        if exe and exe != "?":
+            return exe in BROWSER_EXE_NAMES
+        return win32gui.GetClassName(hwnd) == "MozillaWindowClass"
+    except Exception:
+        return False
 
 # Strategies that do not intentionally call UIA Invoke / BM_CLICK / SetFocus / physical input
 STRICT_BACKGROUND_ALLOWED_STRATEGIES = {
@@ -1010,7 +1029,7 @@ class BackgroundDesktop:
             win_cls = win32gui.GetClassName(hwnd)
         except Exception:
             win_cls = ""
-        if strict_background and win_cls in BROWSER_WINDOW_CLASSES:
+        if strict_background and is_browser_window(hwnd):
             return {
                 "ok": False, "verified": False, "action": action, "strategy_used": None, "attempts": [],
                 "blocked": True, "strict_background_blocked": True, "window_class": win_cls,

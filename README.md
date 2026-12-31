@@ -224,6 +224,18 @@ Being explicit so you pick the right tool for your job:
 
 ## Changelog
 
+### 0.3.1
+Fixes from third-party real-browser review of v0.3.0:
+- Fix password plaintext leak in `browser_snapshot` `text` label when `<input type=password>` has no label (now always `<password field>`, `value` omitted).
+- Fix iframe ref click coordinates: sub-frame rects are now translated to top-level viewport coordinates; hit-test understands iframe frameElement.
+- Add actionability checks: refuse disabled/occluded clicks and readOnly/disabled fills; `fill` verifies the actual field value matches requested value (`verified`).
+- Auto-handle JS `alert`/`confirm`/`prompt` dialogs via CDP event dispatch (`Page.javascriptDialogOpening` -> `Page.handleJavaScriptDialog`), preventing session hangs; `Page.setInterceptFileChooserDialog(True)` so native OS file pickers never pop.
+- Multi-CDP endpoint routing: `target_id` searches all reachable endpoints automatically; `launch_controlled_browser` refuses an already-occupied port instead of attaching to someone else's browser.
+- Fix `subprocess` import in `_find_browser_hwnds_for_url` so minimized-window tracking actually works.
+- `strict_background` now blocks windows only by real browser executable names (`msedge.exe`, `chrome.exe`, ...), no longer blocking Electron apps like Claude/DeepSeek Harness that also use `Chrome_WidgetWin_1`.
+
+### 0.3.0
+
 ### 0.3.0
 - **Complete built-in CDP browser stack (replaces Playwright extension bridges when CDP is reachable):** 6 browser tools (`browser_list_tabs`, `browser_new_tab`, `browser_launch_browser`, `browser_snapshot`, `browser_act`, `browser_eval`).
   - Snapshot refs (`e1`, `e2`, ...) with password redaction; trusted `isTrusted=true` mouse/keyboard/text input via CDP `Input` domain + focus emulation (works in hidden tabs AND truly minimized browser windows without un-minimizing or focusing them).

@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import ctypes
 import itertools
+import subprocess
 import json
 import os
 import time
 from typing import Any, Dict, List, Optional
 
 import requests
+import win32con
 import win32gui
 import win32process
 from websockets.sync.client import connect
@@ -104,14 +106,15 @@ _SNAPSHOT_JS = r"""
   }
 
   function labelFor(el) {
+    const isPwd = (el.tagName && el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password');
     let t = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('alt') || '').trim();
     if (t) return t;
     if (el.labels && el.labels.length) {
       t = Array.from(el.labels).map(l => (l.innerText || '').trim()).join(' ').trim();
       if (t) return t;
     }
-    t = (el.innerText || el.textContent || el.value || '').trim();
-    return t.replace(/\s+/g, ' ').slice(0, 120);
+    t = isPwd ? '<password field>' : (el.innerText || el.textContent || el.value || '').trim();
+    return isPwd ? t : t.replace(/\s+/g, ' ').slice(0, 120);
   }
 
   function collectFromDoc(doc, framePrefix, win) {
@@ -129,15 +132,29 @@ _SNAPSHOT_JS = r"""
       counter++;
       const ref = (framePrefix || '') + 'e' + counter;
       refs.set(ref, el);
-      const r = el.getBoundingClientRect();
+      let r = el.getBoundingClientRect();
+      // Map coordinates from sub-frame viewport into TOP-LEVEL window viewport coordinates so CDP Input clicks land right.
+      if (win && win !== win.top) {
+        try {
+          let w = win;
+          let xOff = 0, yOff = 0;
+          while (w && w !== w.top && w.frameElement) {
+            const fr = w.frameElement.getBoundingClientRect();
+            xOff += fr.left + (w.getComputedStyle(w.frameElement).borderLeftWidth ? parseFloat(w.getComputedStyle(w.frameElement).borderLeftWidth) : 0);
+            yOff += fr.top + (w.getComputedStyle(w.frameElement).borderTopWidth ? parseFloat(w.getComputedStyle(w.frameElement).borderTopWidth) : 0);
+            w = w.parent;
+          }
+          r = { left: r.left + xOff, top: r.top + yOff, width: r.width, height: r.height };
+        } catch (e) {}
+      }
       let type = el.getAttribute('type') || '';
       const role = el.getAttribute('role') || tag;
-      if (tag === 'input' && type === 'password') type = 'password';
+      if (tag === 'input' && type.toLowerCase() === 'password') type = 'password';
       const item = {
         ref: ref,
         role: role,
         type: type || undefined,
-        text: labelFor(el),
+        text: (type === 'password' ? '<password field>' : labelFor(el)),
         value: (tag === 'input' && el.type !== 'password') || tag === 'textarea' || tag === 'select' ? String(el.value || '').slice(0, 80) : undefined,
         placeholder: el.getAttribute('placeholder') || undefined,
         checked: (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : undefined,
@@ -179,38 +196,63 @@ class CdpSession:
                 f"No CDP debugging endpoint reachable (checked {cdp_url or DEFAULT_CDP_URLS}). "
                 "Start Edge/Chrome with --remote-debugging-port=9222 (or use browser_launch_browser to start a background-controlled browser instance)."
             )
-        self.cdp_url = browsers[0]["cdp_url"]
-        ws_browser_url = browsers[0]["webSocketDebuggerUrl"]
-        if not ws_browser_url:
-            r = requests.get(self.cdp_url + "/json/version", timeout=timeout).json()
-            ws_browser_url = r["webSocketDebuggerUrl"]
-
-        pages = [t for t in requests.get(self.cdp_url + "/json/list", timeout=timeout).json() if t.get("type") == "page"]
         chosen = None
+        chosen_cdp = None
+        chosen_browser = None
         if target_id:
-            chosen = next((t for t in pages if t.get("id") == target_id), None)
-            if not chosen:
-                raise RuntimeError(f"target_id {target_id!r} not found on {self.cdp_url}")
-        elif match_url or match_title:
-            for t in pages:
-                if match_url and match_url.lower() in t.get("url", "").lower():
-                    chosen = t
+            # Search ALL reachable endpoints for this target_id so multi-browser setups work without manual cdp_url
+            for b in browsers:
+                try:
+                    pages = [t for t in requests.get(b["cdp_url"] + "/json/list", timeout=timeout).json() if t.get("type") == "page"]
+                except Exception:
+                    continue
+                hit = next((t for t in pages if t.get("id") == target_id), None)
+                if hit:
+                    chosen, chosen_cdp, chosen_browser = hit, b["cdp_url"], b
                     break
-                if match_title and match_title.lower() in t.get("title", "").lower():
-                    chosen = t
-                    break
             if not chosen:
-                raise RuntimeError(f"No tab matched url~{match_url!r} or title~{match_title!r} on {self.cdp_url}")
+                raise RuntimeError(f"target_id {target_id!r} not found on any reachable CDP endpoint ({[b['cdp_url'] for b in browsers]}). Call browser_list_tabs first.")
+            self.cdp_url = chosen_cdp
+            ws_browser_url = chosen_browser.get("webSocketDebuggerUrl") or requests.get(self.cdp_url + "/json/version", timeout=timeout).json()["webSocketDebuggerUrl"]
         else:
-            raise RuntimeError("Specify target_id, match_url, or match_title (call browser_list_tabs first).")
+            self.cdp_url = browsers[0]["cdp_url"]
+            ws_browser_url = browsers[0]["webSocketDebuggerUrl"]
+            if not ws_browser_url:
+                r = requests.get(self.cdp_url + "/json/version", timeout=timeout).json()
+                ws_browser_url = r["webSocketDebuggerUrl"]
+            if match_url or match_title:
+                # Search all endpoints in order for match_url/match_title too
+                for b in browsers:
+                    try:
+                        pages = [t for t in requests.get(b["cdp_url"] + "/json/list", timeout=timeout).json() if t.get("type") == "page"]
+                    except Exception:
+                        continue
+                    for t in pages:
+                        if (match_url and match_url.lower() in t.get("url", "").lower()) or (match_title and match_title.lower() in t.get("title", "").lower()):
+                            chosen = t
+                            self.cdp_url = b["cdp_url"]
+                            ws_browser_url = b.get("webSocketDebuggerUrl") or ws_browser_url
+                            break
+                    if chosen:
+                        break
+                if not chosen:
+                    raise RuntimeError(f"No tab matched url~{match_url!r} or title~{match_title!r} on any reachable CDP endpoint.")
+            else:
+                raise RuntimeError("Specify target_id, match_url, or match_title (call browser_list_tabs first).")
 
         self.target_id = chosen["id"]
+        self.pending_dialogs: List[Dict[str, str]] = []
         self._ws = connect(ws_browser_url, max_size=None, open_timeout=timeout)
         self._ids = itertools.count(1)
         self._timeout = timeout
         self.session_id = self.call("Target.attachToTarget", {"targetId": self.target_id, "flatten": True}, attach=False)["sessionId"]
         self.call("Page.enable")
         self.call("Runtime.enable")
+        # Prevent native OS file-picker dialogs from opening when a page clicks <input type=file>; callers use upload_files explicitly.
+        try:
+            self.call("Page.setInterceptFileChooserDialog", {"enabled": True})
+        except Exception:
+            pass
         self.call("DOM.enable")
         # Critical for background tabs: Chromium throttles/ignores Input.dispatchMouseEvent and key events
         # on tabs with visibilityState === 'hidden' unless renderer focus emulation is enabled.
@@ -232,6 +274,45 @@ class CdpSession:
         except Exception:
             pass
 
+    def _handle_event(self, resp: Dict[str, Any]) -> None:
+        method = resp.get("method", "")
+        params = resp.get("params") or {}
+        if method == "Page.javascriptDialogOpening":
+            dtype = params.get("type", "alert")
+            msg = params.get("message", "")[:200]
+            self.pending_dialogs.append({"type": dtype, "message": msg})
+            # Auto-dismiss (accept alerts, dismiss confirm/prompt with default false/cancel so pages don't think user clicked OK)
+            accept = (dtype == "alert")
+            try:
+                self._raw_send("Page.handleJavaScriptDialog", {"accept": accept}, session_id=self.session_id)
+            except Exception:
+                pass
+
+    def _pump_events(self, seconds: float = 0.05) -> None:
+        """Read non-blocking/pending websocket messages for `seconds` to process JavaScript dialogs & events."""
+        if seconds <= 0:
+            return
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                raw = self._ws.recv(timeout=max(0.01, end - time.time()))
+                if raw is None:
+                    break
+                msg = json.loads(raw)
+                if "method" in msg:
+                    self._handle_event(msg)
+                else:
+                    # unsolicited response to our _raw_send handleJavaScriptDialog — ignore (already consumed id)
+                    continue
+            except Exception:
+                break
+
+    def _raw_send(self, method: str, params: Optional[Dict[str, Any]], session_id: Optional[str]) -> None:
+        msg: Dict[str, Any] = {"id": next(self._ids), "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self._ws.send(json.dumps(msg))
+
     def call(self, method: str, params: Optional[Dict[str, Any]] = None, attach: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:
         msg_id = next(self._ids)
         msg: Dict[str, Any] = {"id": msg_id, "method": method, "params": params or {}}
@@ -240,8 +321,16 @@ class CdpSession:
         deadline = time.time() + (timeout or self._timeout)
         self._ws.send(json.dumps(msg))
         while time.time() < deadline:
-            raw = self._ws.recv(timeout=max(0.1, deadline - time.time()))
+            remaining = max(0.05, deadline - time.time())
+            try:
+                raw = self._ws.recv(timeout=remaining)
+            except Exception as e:
+                raise TimeoutError(f"CDP {method} timed out after {round(timeout or self._timeout, 2)}s: {e}")
             resp = json.loads(raw)
+            if "method" in resp and resp.get("id") is None:
+                # Async CDP event — handle it (auto-close dialogs!) and KEEP WAITING for our response
+                self._handle_event(resp)
+                continue
             if resp.get("id") == msg_id:
                 if "error" in resp:
                     raise RuntimeError(f"CDP {method} error: {resp['error']}")
@@ -357,11 +446,28 @@ class CdpSession:
                     "(() => { const el = (" + locator_js + ");"
                     "if (!el) return null;"
                     "try { el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); } catch(e) {}"
-                    "const r = el.getBoundingClientRect();"
+                    "const r0 = el.getBoundingClientRect();"
+                    "let r = {left: r0.left, top: r0.top, width: r0.width, height: r0.height};"
+                    "try {"
+                    "  const elWin = el.ownerDocument.defaultView;"
+                    "  if (elWin && elWin !== elWin.top) {"
+                    "    let w = elWin, xOff = 0, yOff = 0;"
+                    "    while (w && w !== w.top && w.frameElement) {"
+                    "      const fr = w.frameElement.getBoundingClientRect();"
+                    "      const stf = w.getComputedStyle(w.frameElement);"
+                    "      xOff += fr.left + (parseFloat(stf.borderLeftWidth) || 0);"
+                    "      yOff += fr.top + (parseFloat(stf.borderTopWidth) || 0);"
+                    "      w = w.parent;"
+                    "    }"
+                    "    r.left += xOff; r.top += yOff;"
+                    "  }"
+                    "} catch(e) {}"
                     "const st = window.getComputedStyle(el);"
                     "const vis = st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;"
+                    "const isPwd = (el.type || '').toLowerCase() === 'password';"
                     "return {x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height, visible: vis,"
-                    "       tag: el.tagName.toLowerCase(), type: el.type || '', text: (el.innerText || el.value || '').slice(0, 60)};"
+                    "       tag: el.tagName.toLowerCase(), type: el.type || '', disabled: !!el.disabled || !!el.getAttribute('aria-disabled') && el.getAttribute('aria-disabled')==='true', readOnly: !!el.readOnly, isPassword: isPwd,"
+                    "       text: isPwd ? '<password field>' : String(el.innerText || el.value || '').slice(0, 60)};"
                     "})()"
                 )
                 if info:
@@ -389,19 +495,40 @@ class CdpSession:
               index: int = 0, button: str = "left", double: bool = False, trusted: bool = True, wait_timeout: float = 5.0) -> Dict[str, Any]:
         loc = self._locator_js(ref, selector, text_contains, index=index)
         box = self._get_element_box(loc, wait_timeout=wait_timeout)
+        if box.get("disabled"):
+            return {"ok": False, "verified": False, "error": f"Element is disabled (cannot click): {box['text']!r}"}
         if not box["visible"]:
-            # Fallback for elements that need DOM click (e.g. hidden checkbox styled by label)
+            if trusted:
+                return {"ok": False, "verified": False, "error": f"Element is not visible and trusted=True (refusing to use DOM el.click()); use trusted=False for JS click fallback. Target: {box['text']!r}"}
             self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.click(); return true; }})()")
             time.sleep(0.25)
-            return {"ok": True, "method": "dom_click_hidden_element", "element": box["text"]}
+            return {"ok": True, "verified": False, "method": "dom_click_untrusted_hidden", "element": box["text"]}
+
+        # Hit-target check: verify what element actually receives the click at (x,y) is the target (or its descendant) -> catches occluded/covered buttons
+        cx, cy = round(box["x"], 1), round(box["y"], 1)
+        hit_ok = self.evaluate(
+            f"(() => {{ const target = ({loc}); if (!target) return false;"
+            f"const hit = document.elementFromPoint({cx}, {cy});"
+            f"if (!hit) return false;"
+            f"if (hit === target || target.contains(hit) || hit.contains(target)) return true;"
+            f"try {{ const fe = target.ownerDocument.defaultView.frameElement; if (fe && (hit === fe || fe.contains(hit))) return true; }} catch(e) {{}}"
+            f"return false; }})()"
+        )
+        if trusted and not hit_ok:
+            return {"ok": False, "verified": False, "error": f"Click point ({cx},{cy}) is covered by another element (occluded/sticky overlay). Refusing blind click to avoid wrong target. Target: {box['text']!r}"}
+
+        before_sig = self.evaluate("({href: location.href, bodyLen: (document.body && document.body.innerText || '').length})")
         if trusted:
-            self._mouse_click_xy(box["x"], box["y"], button=button, clicks=(2 if double else 1))
+            self._mouse_click_xy(cx, cy, button=button, clicks=(2 if double else 1))
             method = "cdp_input_trusted_click"
         else:
             self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.click(); return true; }})()")
             method = "dom_click_untrusted"
-        time.sleep(0.3)
-        return {"ok": True, "method": method, "element": box["text"], "coords": [round(box["x"], 1), round(box["y"], 1)]}
+        self._pump_events(0.35)
+        # Verify action had some observable effect (checkbox state, element state, URL change, or DOM mutation) unless it's an unknown custom div
+        after = self.evaluate(f"(() => {{ const el = ({loc}); return {{url: location.href, checked: (el && typeof el.checked !== 'undefined') ? el.checked : null, expanded: el ? el.getAttribute('aria-expanded') : null}}; }})()") or {}
+        changed = (after.get("url") != before_sig.get("href")) or (before_sig.get("bodyLen") != (self.evaluate("(document.body && document.body.innerText || '').length") or 0))
+        return {"ok": True, "verified": bool(changed), "method": method, "element": box["text"], "coords": [cx, cy]}
 
     def fill(self, value: str, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
              index: int = 0, trusted: bool = True, wait_timeout: float = 5.0) -> Dict[str, Any]:
@@ -410,6 +537,10 @@ class CdpSession:
         loc = self._locator_js(ref, selector, text_contains, index=index)
         box = self._get_element_box(loc, wait_timeout=wait_timeout)
 
+        if box.get("readOnly") or box.get("disabled"):
+            return {"ok": False, "verified": False, "error": f"Target field is readOnly/disabled (cannot fill): {box['text']!r}"}
+        if trusted and not box["visible"]:
+            return {"ok": False, "verified": False, "error": "Target field is not visible for trusted fill; use trusted=False (JS native setter) if intentional."}
         if trusted and box["visible"]:
             # 1) Click into element via trusted CDP mouse events (sets DOM focus inside page, never activates window)
             self._mouse_click_xy(box["x"], box["y"])
@@ -426,7 +557,9 @@ class CdpSession:
                 "(() => { const el = (" + loc + "); if (el) { el.dispatchEvent(new Event('change', {bubbles:true})); } return el ? (el.value !== undefined ? el.value : el.textContent) : null; })()"
             )
             cur_val = self.evaluate(f"(() => {{ const el = ({loc}); return el ? (el.value !== undefined ? el.value : el.textContent) : null; }})()")
-            return {"ok": True, "method": "cdp_trusted_insertText", "value": cur_val}
+            ok_val = (cur_val == str(value))
+            return {"ok": ok_val, "verified": ok_val, "method": "cdp_trusted_insertText", "value": cur_val, "expected_value": str(value),
+                    **({} if ok_val else {"error": f"Field value after fill is {cur_val!r}, expected {str(value)!r} (fill did not take effect)"})}
 
         # Native setter fallback (React-safe without focusing)
         expr = (
@@ -444,8 +577,13 @@ class CdpSession:
             "return {ok: true, method: 'native_setter_events', value: (el.value !== undefined ? el.value : el.textContent)};"
             "})()"
         )
-        res = self.evaluate(expr)
+        res = self.evaluate(expr) or {}
         time.sleep(0.2)
+        ok_val = bool(res.get("ok")) and (res.get("value") == str(value))
+        res["ok"] = ok_val
+        res["verified"] = ok_val
+        if not ok_val:
+            res["error"] = f"Field value after fill is {res.get('value')!r}, expected {str(value)!r}"
         return res
 
     def press_key(self, key: str, ref: Optional[str] = None, selector: Optional[str] = None,
@@ -484,7 +622,7 @@ class CdpSession:
                 down["text"] = text if text is not None else ch
             self.call("Input.dispatchKeyEvent", down)
             self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": ch, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers})
-        time.sleep(0.25)
+        self._pump_events(0.25)
         return {"ok": True, "method": "cdp_dispatchKeyEvent", "key": key, "modifiers": modifiers}
 
     def press_enter(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
@@ -722,8 +860,16 @@ def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blan
     import socket
 
     if port:
-        # use given port if free, else error clearly
-        pass
+        # Check whether the TCP port is already bound by an existing process (prevents accidentally attaching to another browser)
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            try:
+                s.bind(("127.0.0.1", int(port)))
+            except OSError as e:
+                raise RuntimeError(
+                    f"Requested CDP port {port} is ALREADY IN USE (another browser or service is listening on it). "
+                    f"Refusing to launch — pick another port or pass port=0 to auto-select a free port. ({e})"
+                )
     else:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -786,6 +932,17 @@ def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blan
                 pass
             time.sleep(0.03)
 
+        if ready_at is not None:
+            # Verify our launched process is still the one serving CDP (or belongs to its process tree)
+            try:
+                proc.poll()
+                alive = (proc.returncode is None)
+            except Exception:
+                alive = True
+            # If proc exited early and port is alive, an existing browser owned that port (race condition) -> do NOT claim it
+            if not alive:
+                _kill_proc_tree(proc)
+                return {"ok": False, "error": f"Launched browser process exited early while port {port} still responds — port was taken by another browser. Use port=0 for auto port.", "pid": proc.pid}
         if ready_at is None:
             _kill_proc_tree(proc)
             return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s (process tree cleaned up)", "pid": proc.pid}

@@ -265,6 +265,10 @@ def browser_new_tab(url: str, cdp_url: Optional[str] = None) -> str:
     fg0 = win32gui.GetForegroundWindow()
     try:
         res = create_background_tab(url, cdp_url=cdp_url)
+        # Track windows of the actual cdp_url used (even when caller omitted cdp_url) to keep minimized windows minimized
+        for h in _find_browser_hwnds_for_url(res.get("cdp_url") or cdp_url or ""):
+            if h not in was_min:
+                was_min[h] = bool(win32gui.IsIconic(h))
         # If any window that was minimized got un-minimized by Chromium during this call, push it back WITHOUT activating
         re_minimized = []
         for h, m in was_min.items():
@@ -435,6 +439,8 @@ def browser_act(action: str, target_id: Optional[str] = None, match_url: Optiona
             res["minimized_kept"] = all(_wg.IsIconic(h) for h, m in min_state_before.items() if m and _wg.IsWindow(h))
             res["method_detail"] = res.get("method")
             res["method"] = "cdp_background_no_focus"
+            if s.pending_dialogs:
+                res["js_dialogs_auto_handled"] = s.pending_dialogs
             return _j(res)
     except Exception as e:
         return _j({"ok": False, "error": f"{type(e).__name__}: {e}", "method": "cdp_background_no_focus"})
@@ -448,7 +454,11 @@ def browser_eval(expression: str, target_id: Optional[str] = None, match_url: Op
     try:
         with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
             val = s.evaluate(expression)
-            return _j({"ok": True, "value": val})
+            s._pump_events(0.2)
+            out = {"ok": True, "value": val}
+            if s.pending_dialogs:
+                out["js_dialogs_auto_handled"] = s.pending_dialogs
+            return _j(out)
     except Exception as e:
         return _j({"ok": False, "error": f"{type(e).__name__}: {e}"})
 
