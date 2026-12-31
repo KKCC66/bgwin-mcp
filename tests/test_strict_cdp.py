@@ -188,3 +188,79 @@ def test_cdp_never_calls_activate_target():
     assert 'method: "Target.activateTarget"' not in src
     assert '"Target.activateTarget"' not in src.split('def navigate')[1].split('def evaluate')[0] or 'NEVER' in src[:800]
     assert '"background": True' in src  # background tab creation uses background=True
+
+
+def test_cdp_snapshot_refs_trusted_input_select_upload_on_headless(headless_cdp, tmp_path):
+    """End-to-end test covering the Playwright-bridge features in TRUE background (headless browser):
+    browser_snapshot refs -> fill(ref) -> select(ref) -> upload(ref) -> key(ref) -> click(ref) with isTrusted check."""
+    import urllib.request
+    from bgwin_mcp import server
+    from bgwin_mcp.cdp import create_background_tab, CdpSession
+
+    cdp_url = headless_cdp
+    bt_new = getattr(server.browser_new_tab, "fn", server.browser_new_tab)
+    bt_act = getattr(server.browser_act, "fn", server.browser_act)
+    bt_snap = getattr(server.browser_snapshot, "fn", server.browser_snapshot)
+
+    tab = json.loads(bt_new("about:blank", cdp_url=cdp_url))
+    assert tab["ok"] and tab["background"] is True
+    tid = tab["target_id"]
+    probe_file = tmp_path / "hello_upload.txt"
+    probe_file.write_text("upload payload", encoding="utf-8")
+
+    html = (
+        "data:text/html;charset=utf-8,<html><body>"
+        "<input id='nm' type='text' placeholder='YourName'/>"
+        "<input id='pw' type='password' placeholder='SecretPwd'/>"
+        "<select id='sc'><option value='1'>One</option><option value='2'>Two</option></select>"
+        "<input id='fl' type='file'/>"
+        "<button id='go' onclick=\""
+        "document.getElementById('res').textContent='OK:'+document.getElementById('nm').value+':'+document.getElementById('sc').value+':'+document.getElementById('fl').files.length;"
+        "\">SubmitNow</button><div id='res'>none</div></body></html>"
+    )
+    try:
+        r = json.loads(bt_act("navigate", target_id=tid, url=html, cdp_url=cdp_url))
+        # Headless browser has no desktop window at all — ok and verified are the key assertions here.
+        assert r["ok"] is True
+
+        # Track isTrusted flags on text input and button
+        with CdpSession(target_id=tid, cdp_url=cdp_url) as s:
+            s.evaluate("window.__trust = []; ['mousedown','click','input'].forEach(function(t){document.addEventListener(t,function(e){ if(e.target.id==='nm'||e.target.id==='go') window.__trust.push(e.target.id+':'+t+':'+e.isTrusted); },true);}); return true;")
+
+        snap = json.loads(bt_snap(target_id=tid, cdp_url=cdp_url))
+        assert snap["element_count"] >= 5
+        refs = {el.get("placeholder") or el.get("text"): el["ref"] for el in snap["elements"] if "placeholder" in el or "text" in el}
+
+        nm_ref = refs["YourName"]
+        pw_ref = refs["SecretPwd"]
+        btn_ref = next(v for k, v in refs.items() if "SubmitNow" in k)
+        sel_ref = next(el["ref"] for el in snap["elements"] if el.get("role") == "select")
+        file_ref = next(el["ref"] for el in snap["elements"] if el.get("type") == "file")
+
+        # Fill password and verify snapshot never leaks password values
+        json.loads(bt_act("fill", target_id=tid, ref=pw_ref, value="secret123", cdp_url=cdp_url))
+        snap2 = json.loads(bt_snap(target_id=tid, cdp_url=cdp_url))
+        assert all("secret123" not in json.dumps(el) for el in snap2["elements"]), "password leaked into snapshot!"
+
+        rf = json.loads(bt_act("fill", target_id=tid, ref=nm_ref, value="Alice", cdp_url=cdp_url))
+        assert rf["ok"] and rf["value"] == "Alice"
+
+        rs = json.loads(bt_act("select", target_id=tid, ref=sel_ref, option_label="Two", cdp_url=cdp_url))
+        assert rs["ok"] and rs["selected_value"] == "2"
+
+        ru = json.loads(bt_act("upload", target_id=tid, ref=file_ref, files=[str(probe_file)], cdp_url=cdp_url))
+        assert ru["ok"] and ru["files_attached"] == 1 and ru["method_detail"] == "DOM.setFileInputFiles_no_dialog"
+
+        # Keyboard test: press End then type extra char? Use key with ref to focus and test Escape doesn't crash
+        rk = json.loads(bt_act("key", target_id=tid, ref=nm_ref, key="End", cdp_url=cdp_url))
+        assert rk["ok"] and rk["method_detail"] == "cdp_dispatchKeyEvent"
+
+        rb = json.loads(bt_act("click", target_id=tid, ref=btn_ref, expect_text="OK:Alice:2:1", cdp_url=cdp_url))
+        assert rb["ok"] is True and rb["verified"] is True
+
+        with CdpSession(target_id=tid, cdp_url=cdp_url) as s:
+            trust = s.evaluate("window.__trust")
+        assert trust, "no events recorded"
+        assert all(x.endswith(":true") for x in trust), f"untrusted input events generated: {trust}"
+    finally:
+        urllib.request.urlopen(f"{cdp_url}/json/close/{tid}", timeout=5).read()

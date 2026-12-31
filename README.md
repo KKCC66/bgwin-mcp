@@ -147,7 +147,9 @@ Yes. By default tools return JSON text. Calling `get_agent_guide()` teaches mode
 | `get_annotated_screenshot` | Set-of-Marks image with numbered boxes on interactive controls + legend JSON for vision models. |
 | `browser_list_tabs` | List tabs exposed over CDP (`target_id`, title, url) via pure HTTP — never focuses any window. |
 | `browser_new_tab` | Open a background tab via CDP `Target.createTarget(background=True)` — never brings the browser to front. |
-| `browser_act` | Act on a browser tab via CDP: `navigate`, `fill` (React-safe), `click`, `press_enter`, `get_info`, with optional `expect_text` verification. Never focuses the browser. |
+| `browser_launch_browser` | Launch a dedicated Edge/Chrome instance with CDP enabled (own profile dir, minimized or headless by default) — use when your current browser wasn't started with `--remote-debugging-port`. |
+| `browser_snapshot` | Playwright-style compact list of interactive elements with short `ref` IDs (`e1`, `e2`, ...) + brief page text. Never exposes password values. Pass `ref` to `browser_act`. |
+| `browser_act` | Full browser actions via CDP in true background: `navigate`, `snapshot`, `click` (single/double/right, **trusted `isTrusted=true` events** via CDP `Input` domain — no OS mouse/focus), `fill` (trusted input or React-safe setter), `key` (incl. chords via `modifiers` bitmask), `press_enter`, `select` (dropdowns), `hover`, `upload` (`DOM.setFileInputFiles` — **never opens file-picker dialogs**), `get_info`. Supports `expect_text` / `expect_url_contains` verification. |
 | `browser_eval` | Evaluate JS in a tab via CDP (`returnByValue=True`, `alert`/`confirm` suppressed). Never focuses the browser. |
 | `act` | Verified action runner: `invoke`, `set_text`, `type_text`, `click` (screenshot coords), `key` (VK codes). Automatic strategy fallback + `expect` verification. |
 | `list_recipes` / `run_recipe` | Discover and run verified app-specific recipes. |
@@ -211,7 +213,7 @@ pytest -q
 Being explicit so you pick the right tool for your job:
 
 - **Apps where background automation is weak or fails:**
-  - **GPU-composited Chromium / Electron / WebView2 windows** (Edge, Chrome, VS Code, Slack): `PrintWindow` often returns a uniform black image (we detect and warn about this rather than silently grabbing your screen). Use Playwright / CDP for web automation instead, and UIA `inspect_controls` / `act` for native app chrome.
+  - **Browser HWND messages / GPU PrintWindow**: sending window messages or UIA Invoke to browser HWNDs activates them. Use the CDP `browser_*` tools for web pages (they replace a Playwright bridge whenever a CDP debugging port is available, and never focus windows); `get_screenshot` on GPU-composited windows may return blank/black (flagged in output). For desktop apps' native chrome, UIA `inspect_controls` works cleanly.
   - **Some UWP / WinUI3 builds** (e.g. newer Microsoft Store Notepad): may ignore unfocused chords like Ctrl+Shift+S sent via `PostMessage`. `notepad_save_to` reports a clear error rather than guessing.
   - **DirectX/OpenGL games, full custom canvases, and anti-automation software**: `PostMessage` and synthetic clicks are often ignored or filtered.
   - **Admin-elevated apps** when `bgwin-mcp` is running non-elevated (Windows UIPI).

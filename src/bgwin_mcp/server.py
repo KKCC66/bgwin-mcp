@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -64,7 +65,7 @@ def get_agent_guide() -> str:
             "4. To click a button: call act(hwnd, action='invoke', target={'name': ..., 'type': 'Button'}, expect=...). If UIA Invoke fails or does nothing, it falls back to native HWND click messages.",
             "5. If UIA is empty or custom-drawn (games, DirectX, custom Qt): call get_annotated_screenshot(hwnd) to see numbered boxes on controls, or call get_screenshot(hwnd) and click with act(hwnd, action='click', x=..., y=..., img=True, target_window='child'). Coordinates are in screenshot pixels.",
             "6. For known apps, use list_recipes() and run_recipe(...) — recipes include safety prechecks (e.g. WeChat refuses to send if the open chat does not match expected_chat).",
-            "7. FOR BROWSER / WEB TASKS: NEVER use act() on browser HWNDs (Chromium activates on window messages/UIA Invoke). Use browser_list_tabs -> browser_act(action=navigate/fill/click/press_enter) or browser_eval via CDP — true background without focusing windows. By default native act() also runs with strict_background=True (blocks uia_invoke/BM_CLICK/physical input that focus windows).",
+            "7. FOR BROWSER / WEB TASKS (fully replaces Playwright extension bridge): use CDP browser tools — browser_list_tabs (or browser_new_tab / browser_launch_browser if no CDP endpoint yet) -> browser_snapshot (gets element refs like e5) -> browser_act(action=click/fill/select/upload/key, ref='e5', expect_text=...). These use CDP Input domain (isTrusted=true events WITHOUT OS mouse/focus) and work even while browser is minimized. NEVER use act() on browser HWNDs (Chromium activates on window messages/UIA Invoke). By default native act() also runs with strict_background=True.",
         ],
         "limitations": [
             "Windows only (Win10/11).",
@@ -264,63 +265,145 @@ def browser_new_tab(url: str, cdp_url: Optional[str] = None) -> str:
 
 
 @mcp.tool()
-def browser_act(action: str, target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None,
-                url: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
-                value: Optional[str] = None, expect_text: Optional[str] = None, cdp_url: Optional[str] = None) -> str:
-    """Perform an action on a browser page via CDP in TRUE background (no window activation, no mouse movement, works while browser is minimized or covered).
-
-    Target a tab with target_id (from browser_list_tabs), or match_url / match_title substring.
-    action:
-      - 'navigate': go to url (needs url). Never focuses the tab.
-      - 'fill': set input/textarea value (needs selector or text_contains + value; React-safe native setter + input/change events).
-      - 'click': DOM click (needs selector or text_contains to match button/link text). Avoids OS focus events entirely.
-      - 'press_enter': submit form or press Enter on element matching selector.
-      - 'get_info': return current url, title, and optional page text presence.
-
-    Verification: optional expect_text checks that the text appears in the page after action (ok=true only if found).
-    """
+def browser_snapshot(target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None,
+                     max_items: int = 250, text_chars: int = 1200, cdp_url: Optional[str] = None) -> str:
+    """Get a compact snapshot of a browser page's interactive elements with short reference IDs (e.g. e1, e2, ...).
+    Each element includes ref, role/tag, type, text/label, value (non-password), placeholder, checked, rect.
+    Pass ref='e5' to browser_act afterwards — you do NOT need to write CSS selectors. Includes a short page_text_excerpt for context.
+    Uses CDP only — never activates or focuses the browser window (works while browser is minimized)."""
     ensure_platform()
     from .cdp import CdpSession
     try:
-        import win32gui as _wg
+        with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
+            data = s.snapshot(max_items=max_items, text_chars=text_chars)
+            return _j(data)
+    except Exception as e:
+        return _j({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+def browser_launch_browser(port: int = 0, url: str = "about:blank", headless: bool = False, minimized: bool = True, user_data_dir: Optional[str] = None) -> str:
+    """Start a dedicated Edge/Chrome browser instance WITH CDP debugging enabled so browser_* tools can connect to it.
+    Use when the user's current browser was not started with --remote-debugging-port.
+    By default starts minimized (or headless if headless=True) using its own persistent profile directory (~/.bgwin-mcp/browser-profile),
+    so it never pops windows or disturbs the user's existing browser. Returns cdp_url to pass to browser_act/browser_snapshot."""
+    ensure_platform()
+    from .cdp import launch_controlled_browser
+    try:
+        return _j(launch_controlled_browser(port=port, url=url, headless=headless, user_data_dir=user_data_dir, minimized=minimized))
+    except Exception as e:
+        return _j({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+@mcp.tool()
+def browser_act(action: str, target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None,
+                url: Optional[str] = None, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
+                index: int = 0, value: Optional[str] = None, key: Optional[str] = None, modifiers: int = 0,
+                option_value: Optional[str] = None, option_label: Optional[str] = None, option_index: Optional[int] = None,
+                files: Optional[List[str]] = None, button: str = "left", double: bool = False,
+                trusted: bool = True, wait_timeout: float = 5.0,
+                expect_text: Optional[str] = None, expect_url_contains: Optional[str] = None,
+                cdp_url: Optional[str] = None) -> str:
+    """Perform actions on a browser tab via CDP in TRUE BACKGROUND — never moves the OS mouse, never focuses or activates the browser window (works while browser is minimized or covered).
+
+    Select target tab with target_id (from browser_list_tabs), or match_url / match_title substring, or open fresh via browser_new_tab.
+    Element targeting (for element actions): ref='e5' (from browser_snapshot, easiest!), OR selector (CSS), OR text_contains (button/link text), plus optional index.
+    Actions:
+      - 'navigate': go to url.
+      - 'snapshot': same as browser_snapshot (list interactive elements with refs).
+      - 'click': trusted mouse click (isTrusted=true via CDP Input domain — no OS focus change); set double=True for double-click, button='right' for right-click, trusted=False for JS click.
+      - 'fill': set text (trusted=True default: trusted click focuses input in-page then Input.insertText — works on React/Vue controlled inputs and rich text; trusted=False uses JS native setter).
+      - 'key': press key (key='Enter', 'Tab', 'Escape', 'Backspace', 'ArrowDown', or letter like 'a'; modifiers bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8 e.g. Ctrl+A is modifiers=2).
+      - 'press_enter': press Enter (optional ref/selector to target first).
+      - 'select': select option on <select> via option_value, option_label, or option_index.
+      - 'hover': move virtual mouse over element (no OS cursor move).
+      - 'upload': attach local file paths from 'files' list to <input type=file> via DOM.setFileInputFiles (NEVER opens native file picker dialog!).
+      - 'get_info': return current url, title, readyState.
+
+    Verification: optional expect_text (text on page) and expect_url_contains (substring of location.href). Waits briefly for element to appear before acting (wait_timeout seconds).
+    """
+    ensure_platform()
+    from .cdp import CdpSession
+    import win32gui as _wg
+    try:
         with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
             fg0 = _wg.GetForegroundWindow()
             if action == "navigate":
                 if not url:
                     return _j({"ok": False, "error": "navigate requires url"})
                 res = s.navigate(url)
+            elif action == "snapshot":
+                res = {"ok": True, "snapshot": s.snapshot(max_items=200, text_chars=800)}
+            elif action == "click":
+                res = s.click(ref=ref, selector=selector, text_contains=text_contains, index=index, button=button, double=double, trusted=trusted, wait_timeout=wait_timeout)
             elif action == "fill":
                 if value is None:
                     return _j({"ok": False, "error": "fill requires value"})
-                res = s.fill(value, selector=selector, text_contains=text_contains)
-            elif action == "click":
-                res = s.click(selector=selector, text_contains=text_contains)
+                res = s.fill(value, ref=ref, selector=selector, text_contains=text_contains, index=index, trusted=trusted, wait_timeout=wait_timeout)
+            elif action == "key":
+                if not key:
+                    return _j({"ok": False, "error": "key requires key (e.g. 'Enter', 'Escape', 'a')"})
+                res = s.press_key(key, ref=ref, selector=selector, modifiers=modifiers)
             elif action == "press_enter":
-                res = s.press_enter(selector=selector)
+                res = s.press_enter(ref=ref, selector=selector, text_contains=text_contains)
+            elif action == "select":
+                res = s.select_option(value=option_value, label=option_label, index=option_index, ref=ref, selector=selector)
+            elif action == "hover":
+                res = s.hover(ref=ref, selector=selector, text_contains=text_contains)
+            elif action == "upload":
+                if not files:
+                    return _j({"ok": False, "error": "upload requires files (list of absolute file paths)"})
+                res = s.upload_files(files, ref=ref, selector=selector)
             elif action == "get_info":
                 res = {"ok": True}
             else:
                 return _j({"ok": False, "error": f"unsupported browser action {action!r}"})
 
-            res["current"] = s.evaluate("({url: location.href, title: document.title})")
+            if isinstance(res, dict) and res.get("ok") is False:
+                res["fg_changed"] = False
+                return _j(res)
+
+            # Page transitions (form submit / navigation) can happen asynchronously; give readyState a moment
+            time.sleep(0.3)
+            try:
+                res["current"] = s.get_info()
+            except Exception:
+                res["current"] = None
+
             if expect_text:
-                found = bool(s.evaluate("document.body.innerText.includes(" + json.dumps(expect_text) + ")"))
+                found = False
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not found:
+                    try:
+                        found = bool(s.evaluate("document.body.innerText.includes(" + json.dumps(expect_text) + ")"))
+                    except Exception:
+                        pass
+                    if not found:
+                        time.sleep(0.2)
                 res["expect_text"] = expect_text
-                res["expect_ok"] = found
-                res["verified"] = found
-                res["ok"] = bool(res.get("ok", True) and found)
+                res["expect_text_ok"] = found
+            if expect_url_contains:
+                cur_url = (res.get("current") or {}).get("url", "")
+                res["expect_url_contains"] = expect_url_contains
+                res["expect_url_ok"] = expect_url_contains in cur_url
+
+            if "expect_text_ok" in res or "expect_url_ok" in res:
+                all_ok = res.get("expect_text_ok", True) and res.get("expect_url_ok", True)
+                res["verified"] = all_ok
+                res["ok"] = all_ok
             else:
-                res["verified"] = bool(res.get("ok", False)) and action != "get_info"
+                res["verified"] = False
             res["fg_changed"] = (_wg.GetForegroundWindow() != fg0)
-            res["method"] = "cdp_no_window_focus"
+            res["method_detail"] = res.get("method")
+            res["method"] = "cdp_background_no_focus"
             return _j(res)
     except Exception as e:
-        return _j({"ok": False, "error": f"{type(e).__name__}: {e}", "method": "cdp_no_window_focus"})
+        return _j({"ok": False, "error": f"{type(e).__name__}: {e}", "method": "cdp_background_no_focus"})
 
 
 @mcp.tool()
 def browser_eval(expression: str, target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None, cdp_url: Optional[str] = None) -> str:
-    """Run a JavaScript expression in a specific browser tab via CDP Runtime.evaluate (returnByValue=True, JS alert/confirm dialogs suppressed so they never pop windows). Never focuses the browser window. Useful for reading page text, checking login state, or complex DOM interactions in the background."""
+    """Run a JavaScript expression in a browser tab via CDP Runtime.evaluate (returnByValue=True, JS alert/confirm suppressed so they never pop windows). Never focuses the browser window."""
     ensure_platform()
     from .cdp import CdpSession
     try:

@@ -2,19 +2,16 @@
 """
 bgwin_mcp.cdp — True background browser control via Chrome DevTools Protocol (CDP).
 
-Why this exists:
-  Sending Win32 mouse/key messages (PostMessage WM_LBUTTONDOWN, VK_RETURN) or calling UIA Invoke /
-  SetFocus on Edge/Chrome causes Chromium to activate its window via WM_MOUSEACTIVATE — popping a
-  minimized browser to the foreground. CDP commands run inside the browser's rendering pipeline
-  and NEVER touch Windows window activation.
-
-Rules enforced in this module:
-  * NEVER call Target.activateTarget or Page.bringToFront.
-  * New tabs (when explicitly requested) are created with Target.createTarget({"background": True}).
-  * React-safe form filling uses the native HTMLInputElement / HTMLTextAreaElement value setter plus
-    bubbling 'input' and 'change' events (works without DOM focus or OS focus).
-  * JS dialogs (alert/confirm/prompt) are suppressed during background evaluations so a page script
-    can never pop a native blocking dialog window on the user's desktop.
+Replaces Playwright-style extension bridges for browsers reachable via a CDP debugging port:
+  * Input via CDP Input.dispatchMouseEvent / Input.dispatchKeyEvent / Input.insertText produces
+    isTrusted=true input events inside the page — without moving the OS mouse, without SetFocus,
+    and WITHOUT activating or bringing the browser window to the foreground.
+  * Compact interactive element snapshot (with refs e1, e2, ...) stored in window.__bgwinRefs
+    (an in-memory Map, so no DOM attributes are polluted).
+  * File uploads via DOM.setFileInputFiles — NEVER opens a native OS file-picker dialog.
+  * Select dropdowns, hover, keyboard keys, automatic element-wait polling, and same-origin iframe traversal.
+  * NEVER calls Target.activateTarget or Page.bringToFront.
+  * Suppresses JS alert/confirm/prompt dialogs during evaluations so native dialogs never block/pop.
 """
 from __future__ import annotations
 
@@ -31,18 +28,20 @@ DEFAULT_CDP_URLS = os.environ.get("BGWIN_CDP_URLS", "http://127.0.0.1:9222,http:
 
 
 def normalize_cdp_url(url: str) -> str:
-    u = url.strip().rstrip("/")
+    u = (url or "").strip().rstrip("/")
     if not u.startswith(("http://", "https://")):
         u = "http://" + u
     return u
 
 
 def discover_cdp_browsers(cdp_url: Optional[str] = None, timeout: float = 2.0) -> List[Dict[str, Any]]:
-    """Find reachable CDP debugging endpoints (HTTP probe only — never focuses any window)."""
+    """Find reachable CDP debugging endpoints via HTTP GET /json/version (read-only, never focuses windows)."""
     urls = [cdp_url] if cdp_url else DEFAULT_CDP_URLS
     found = []
     for raw in urls:
         base = normalize_cdp_url(raw)
+        if not base:
+            continue
         try:
             r = requests.get(base + "/json/version", timeout=timeout)
             if r.status_code == 200:
@@ -58,7 +57,7 @@ def discover_cdp_browsers(cdp_url: Optional[str] = None, timeout: float = 2.0) -
 
 
 def list_page_targets(cdp_url: Optional[str] = None) -> List[Dict[str, Any]]:
-    """List open page tabs across all reachable CDP endpoints via HTTP /json/list (zero focus side effects)."""
+    """List open page tabs via HTTP GET /json/list (pure HTTP query — never focuses or switches any tab)."""
     browsers = discover_cdp_browsers(cdp_url)
     out: List[Dict[str, Any]] = []
     for b in browsers:
@@ -78,16 +77,104 @@ def list_page_targets(cdp_url: Optional[str] = None) -> List[Dict[str, Any]]:
     return out
 
 
-class CdpSession:
-    """Short-lived CDP session bound to a single page target (via browser-level flat session)."""
+# ---------------------------------------------------------------------------
+# Snapshot JS (collects interactive controls with temporary refs in window.__bgwinRefs)
+# ---------------------------------------------------------------------------
 
-    def __init__(self, target_id: Optional[str] = None, cdp_url: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None, timeout: float = 15.0):
+_SNAPSHOT_JS = r"""
+(function() {
+  const prev = window.__bgwinRefs;
+  const refs = new Map();
+  window.__bgwinRefs = refs;
+  // Keep old refs working if still attached? Start fresh numbering for unambiguous snapshots.
+  const items = [];
+  let counter = 0;
+  const seen = new Set();
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || parseFloat(style.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    return true;
+  }
+
+  function labelFor(el) {
+    let t = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('alt') || '').trim();
+    if (t) return t;
+    if (el.labels && el.labels.length) {
+      t = Array.from(el.labels).map(l => (l.innerText || '').trim()).join(' ').trim();
+      if (t) return t;
+    }
+    t = (el.innerText || el.textContent || el.value || '').trim();
+    return t.replace(/\s+/g, ' ').slice(0, 120);
+  }
+
+  function collectFromDoc(doc, framePrefix, win) {
+    const sel = 'a, button, input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="combobox"], [role="textbox"], [contenteditable="true"], [onclick], [data-action]';
+    let list;
+    try { list = doc.querySelectorAll(sel); } catch (e) { return; }
+    for (const el of list) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      // skip invisible unless it's a hidden file input (hidden file inputs can't be clicked normally anyway)
+      if (!isVisible(el) && !(el.tagName.toLowerCase() === 'input' && el.type === 'file')) continue;
+      // skip duplicate nested [onclick] when inner button already covered? keep simple: skip empty non-interactive spans with onclick inside buttons
+      const tag = el.tagName.toLowerCase();
+      if (!['a','button','input','textarea','select','summary'].includes(tag) && el.closest('a, button') && el !== el.closest('a, button')) continue;
+      counter++;
+      const ref = (framePrefix || '') + 'e' + counter;
+      refs.set(ref, el);
+      const r = el.getBoundingClientRect();
+      let type = el.getAttribute('type') || '';
+      const role = el.getAttribute('role') || tag;
+      if (tag === 'input' && type === 'password') type = 'password';
+      const item = {
+        ref: ref,
+        role: role,
+        type: type || undefined,
+        text: labelFor(el),
+        value: (tag === 'input' && el.type !== 'password') || tag === 'textarea' || tag === 'select' ? String(el.value || '').slice(0, 80) : undefined,
+        placeholder: el.getAttribute('placeholder') || undefined,
+        checked: (el.type === 'checkbox' || el.type === 'radio') ? !!el.checked : undefined,
+        disabled: !!el.disabled || undefined,
+        frame: framePrefix || undefined,
+        rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+      };
+      // trim undefined keys for compact JSON
+      for (const k of Object.keys(item)) if (item[k] === undefined) delete item[k];
+      items.push(item);
+    }
+    // Same-origin iframes: include their interactive elements prefixed (e.g. f0-e1)
+    try {
+      const frames = doc.querySelectorAll('iframe');
+      let fi = 0;
+      for (const fr of frames) {
+        try {
+          if (fr.contentDocument) collectFromDoc(fr.contentDocument, (framePrefix || '') + 'f' + fi + '-', fr.contentWindow);
+        } catch (e) {}
+        fi++;
+      }
+    } catch (e) {}
+  }
+
+  collectFromDoc(document, '', window);
+  return { url: location.href, title: document.title, count: items.length, items: items };
+})()
+"""
+
+
+class CdpSession:
+    """Short-lived CDP session attached (flatten mode) to one page target — attaching never focuses anything."""
+
+    def __init__(self, target_id: Optional[str] = None, cdp_url: Optional[str] = None,
+                 match_url: Optional[str] = None, match_title: Optional[str] = None, timeout: float = 15.0):
         browsers = discover_cdp_browsers(cdp_url)
         if not browsers:
             raise RuntimeError(
                 f"No CDP debugging endpoint reachable (checked {cdp_url or DEFAULT_CDP_URLS}). "
-                "Start Edge/Chrome with --remote-debugging-port=9222 (on Chromium 136+ with a non-default --user-data-dir), "
-                "or set BGWIN_CDP_URLS to your endpoint."
+                "Start Edge/Chrome with --remote-debugging-port=9222 (or use browser_launch_browser to start a background-controlled browser instance)."
             )
         self.cdp_url = browsers[0]["cdp_url"]
         ws_browser_url = browsers[0]["webSocketDebuggerUrl"]
@@ -95,7 +182,6 @@ class CdpSession:
             r = requests.get(self.cdp_url + "/json/version", timeout=timeout).json()
             ws_browser_url = r["webSocketDebuggerUrl"]
 
-        # Resolve target_id
         pages = [t for t in requests.get(self.cdp_url + "/json/list", timeout=timeout).json() if t.get("type") == "page"]
         chosen = None
         if target_id:
@@ -113,16 +199,23 @@ class CdpSession:
             if not chosen:
                 raise RuntimeError(f"No tab matched url~{match_url!r} or title~{match_title!r} on {self.cdp_url}")
         else:
-            raise RuntimeError("Specify target_id, match_url, or match_title to select a tab (call browser_list_tabs to see them).")
+            raise RuntimeError("Specify target_id, match_url, or match_title (call browser_list_tabs first).")
 
         self.target_id = chosen["id"]
         self._ws = connect(ws_browser_url, max_size=None, open_timeout=timeout)
         self._ids = itertools.count(1)
         self._timeout = timeout
-        # Attach to the page (flatten mode). Attaching does NOT focus or activate the tab.
         self.session_id = self.call("Target.attachToTarget", {"targetId": self.target_id, "flatten": True}, attach=False)["sessionId"]
         self.call("Page.enable")
         self.call("Runtime.enable")
+        self.call("DOM.enable")
+        # Critical for background tabs: Chromium throttles/ignores Input.dispatchMouseEvent and key events
+        # on tabs with visibilityState === 'hidden' unless renderer focus emulation is enabled.
+        # Enabling focus emulation makes Input events trusted AND effective WITHOUT activating any OS window.
+        try:
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
 
     def __enter__(self) -> "CdpSession":
         return self
@@ -150,39 +243,58 @@ class CdpSession:
                 if "error" in resp:
                     raise RuntimeError(f"CDP {method} error: {resp['error']}")
                 return resp.get("result", {})
-            # ignore events and unrelated responses
         raise TimeoutError(f"CDP {method} timed out after {timeout or self._timeout}s")
 
-    def navigate(self, url: str) -> Dict[str, Any]:
-        """Navigate this page via Page.navigate — never calls Target.activateTarget or Page.bringToFront."""
-        res = self.call("Page.navigate", {"url": url})
-        # Poll readinessState briefly via Runtime.evaluate
-        deadline = time.time() + 10.0
+    # --- basics ---
+
+    def navigate(self, url: str, wait_until: str = "interactive", timeout_s: float = 15.0) -> Dict[str, Any]:
+        self.call("Page.navigate", {"url": url}, timeout=timeout_s)
+        deadline = time.time() + timeout_s
         while time.time() < deadline:
             try:
                 st = self.evaluate("document.readyState")
-                if st in ("interactive", "complete"):
+                if st == "complete" or (wait_until == "interactive" and st in ("interactive", "complete")):
                     break
             except Exception:
                 pass
-            time.sleep(0.2)
-        cur = self.evaluate("({url: location.href, title: document.title})")
-        return {"ok": True, "navigated_to": url, "frameId": res.get("frameId"), "current": cur}
+            time.sleep(0.15)
+        info = self.get_info()
+        info["ok"] = True
+        return info
 
-    def evaluate(self, expression: str) -> Any:
-        """Evaluate JS in page context. Suppresses modal JS dialogs so they can never block or pop windows."""
-        wrapped = (
-            "(() => {"
-            " const _a = window.alert, _c = window.confirm, _p = window.prompt;"
-            " window.alert = function(){}; window.confirm = function(){ return true; }; window.prompt = function(){ return null; };"
-            " try { return ( " + expression + " ); }"
-            " finally { window.alert = _a; window.confirm = _c; window.prompt = _p; }"
-            "})()"
-        )
+    def get_info(self) -> Dict[str, Any]:
+        return self.evaluate("({url: location.href, title: document.title, readyState: document.readyState})")
+
+    def evaluate(self, expression: str, await_promise: bool = True) -> Any:
+        """Evaluate a JS expression OR statement block (with return ...). Suppresses alert/confirm/prompt popups."""
+        def _wrap(inner: str) -> str:
+            return (
+                "(() => {"
+                " const _a = window.alert, _c = window.confirm, _p = window.prompt;"
+                " window.alert = function(){}; window.confirm = function(){ return true; }; window.prompt = function(){ return null; };"
+                " try { " + inner + " }"
+                " finally { window.alert = _a; window.confirm = _c; window.prompt = _p; }"
+                "})()"
+            )
+        # 1) Try pure expression form: return (<expr>)
         res = self.call("Runtime.evaluate", {
-            "expression": wrapped,
-            "returnByValue": True,
-            "awaitPromise": True,
+            "expression": _wrap(f"return ({expression});"),
+            "returnByValue": True, "awaitPromise": await_promise,
+        })
+        exc0 = res.get("exceptionDetails")
+        is_syntax0 = bool(exc0 and (exc0.get("exception", {}).get("className") == "SyntaxError" or "SyntaxError" in str(exc0.get("text", ""))))
+        if not exc0:
+            return res.get("result", {}).get("value")
+        if not is_syntax0:
+            # Runtime error inside a valid expression -> do not retry as statements
+            exc = exc0
+            desc = (exc.get("exception") or {}).get("description") or exc.get("text") or str(exc)
+            raise RuntimeError(f"JS exception: {desc}")
+
+        # 2) SyntaxError in expression mode -> caller passed statements; wrap as statements directly
+        res = self.call("Runtime.evaluate", {
+            "expression": _wrap(expression),
+            "returnByValue": True, "awaitPromise": await_promise,
         })
         if "exceptionDetails" in res:
             exc = res["exceptionDetails"]
@@ -190,42 +302,132 @@ class CdpSession:
             raise RuntimeError(f"JS exception: {desc}")
         return res.get("result", {}).get("value")
 
-    def _find_js(self, selector: Optional[str], text_contains: Optional[str]) -> str:
-        """JS snippet returning a target DOM Element into variable `el`."""
+    def snapshot(self, max_items: int = 300, text_chars: int = 1500) -> Dict[str, Any]:
+        """Generate compact numbered snapshot of interactive elements (+ brief heading text context).
+        Stores element refs in window.__bgwinRefs so subsequent ref='e5' actions resolve instantly."""
+        data = self.evaluate(_SNAPSHOT_JS) or {"url": "", "title": "", "items": [], "count": 0}
+        items = data.get("items", [])[:max_items]
+        try:
+            page_text = self.evaluate(
+                "(() => { const t = (document.body && document.body.innerText) || ''; return t.replace(/\\n{3,}/g, '\\n\\n').slice(0, " + str(int(text_chars)) + "); })()"
+            ) or ""
+        except Exception:
+            page_text = ""
+        return {
+            "url": data.get("url"),
+            "title": data.get("title"),
+            "element_count": data.get("count", 0),
+            "returned": len(items),
+            "truncated": data.get("count", 0) > len(items),
+            "elements": items,
+            "page_text_excerpt": page_text,
+        }
+
+    # --- element location with automatic wait ---
+
+    def _locator_js(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None, role: Optional[str] = None, index: int = 0) -> str:
+        """Build a JS expression that returns a target Element or null (searches main doc + same-origin iframes if ref starts with fN-)."""
+        if ref:
+            # ref stored in window.__bgwinRefs on the main document (values may belong to child docs too)
+            r_expr = f"(window.__bgwinRefs && window.__bgwinRefs.get({json.dumps(ref)}))"
+            return f"(function(){{ let el = {r_expr}; if (el && el.isConnected) return el; return null; }})()"
+        idx = int(index)
+        cond = "true"
         if selector and text_contains:
-            return (
-                f"let el = document.querySelector({json.dumps(selector)});"
-            )
+            return f"(function(){{ const l = Array.from(document.querySelectorAll({json.dumps(selector)})).filter(e => ((e.innerText||e.value||e.getAttribute('aria-label')||'').includes({json.dumps(text_contains)}))); return l[{idx}] || null; }})()"
         if selector:
-            return f"let el = document.querySelector({json.dumps(selector)});"
+            return f"(function(){{ const l = document.querySelectorAll({json.dumps(selector)}); return l[{idx}] || null; }})()"
         if text_contains:
-            needle = json.dumps(text_contains)
             return (
-                "let el = Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]'))"
-                f".find(e => ((e.innerText || e.value || '').includes({needle})));"
+                f"(function(){{ const l = Array.from(document.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button], summary'))"
+                f".filter(e => ((e.innerText || e.value || e.getAttribute('aria-label') || '').includes({json.dumps(text_contains)}))); return l[{idx}] || null; }})()"
             )
-        raise RuntimeError("Provide selector (CSS selector) or text_contains (button/link text)")
+        raise RuntimeError("Specify ref (e.g. 'e3' from browser_snapshot), selector (CSS), or text_contains.")
 
-    def click(self, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
-        js_find = self._find_js(selector, text_contains)
-        expr = (
-            "(() => { " + js_find + " ;"
-            "if (!el) return {ok: false, error: 'element not found'};"
-            # dispatch click directly via DOM — does NOT focus OS window or browser window
-            "const tag = el.tagName.toLowerCase();"
-            "if (tag === 'a' && el.href) { el.click(); } else { el.click(); }"
-            "return {ok: true, tag: tag, text: (el.innerText || el.value || '').slice(0, 80)};"
-            "})()"
-        )
-        res = self.evaluate(expr)
-        time.sleep(0.4)
-        return res if isinstance(res, dict) else {"ok": False, "raw": res}
+    def _get_element_box(self, locator_js: str, wait_timeout: float = 5.0) -> Dict[str, Any]:
+        """Wait until element exists and is attached, then return center coords (in CSS viewport pixels), size, visibility, tag."""
+        deadline = time.time() + max(0.0, wait_timeout)
+        last_err = "element not found"
+        while True:
+            try:
+                info = self.evaluate(
+                    "(() => { const el = (" + locator_js + ");"
+                    "if (!el) return null;"
+                    "try { el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); } catch(e) {}"
+                    "const r = el.getBoundingClientRect();"
+                    "const st = window.getComputedStyle(el);"
+                    "const vis = st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;"
+                    "return {x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height, visible: vis,"
+                    "       tag: el.tagName.toLowerCase(), type: el.type || '', text: (el.innerText || el.value || '').slice(0, 60)};"
+                    "})()"
+                )
+                if info:
+                    return info
+            except Exception as e:
+                last_err = str(e)
+            if time.time() >= deadline:
+                break
+            time.sleep(0.2)
+        raise RuntimeError(f"Element not found within {wait_timeout}s ({locator_js[:80]}): {last_err}")
 
-    def fill(self, value: str, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
-        """Set input/textarea/contenteditable value with native setter + input/change events (React-safe, no focus)."""
-        js_find = self._find_js(selector, text_contains)
+    # --- Trusted input via CDP Input domain (isTrusted=true, NO OS window activation) ---
+
+    def _mouse_click_xy(self, x: float, y: float, button: str = "left", clicks: int = 1) -> None:
+        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "none"})
+        for i in range(max(1, clicks)):
+            self.call("Input.dispatchMouseEvent", {
+                "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": i + 1,
+            })
+            self.call("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": i + 1,
+            })
+
+    def click(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
+              index: int = 0, button: str = "left", double: bool = False, trusted: bool = True, wait_timeout: float = 5.0) -> Dict[str, Any]:
+        loc = self._locator_js(ref, selector, text_contains, index=index)
+        box = self._get_element_box(loc, wait_timeout=wait_timeout)
+        if not box["visible"]:
+            # Fallback for elements that need DOM click (e.g. hidden checkbox styled by label)
+            self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.click(); return true; }})()")
+            time.sleep(0.25)
+            return {"ok": True, "method": "dom_click_hidden_element", "element": box["text"]}
+        if trusted:
+            self._mouse_click_xy(box["x"], box["y"], button=button, clicks=(2 if double else 1))
+            method = "cdp_input_trusted_click"
+        else:
+            self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.click(); return true; }})()")
+            method = "dom_click_untrusted"
+        time.sleep(0.3)
+        return {"ok": True, "method": method, "element": box["text"], "coords": [round(box["x"], 1), round(box["y"], 1)]}
+
+    def fill(self, value: str, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
+             index: int = 0, trusted: bool = True, wait_timeout: float = 5.0) -> Dict[str, Any]:
+        """Fill input/textarea/contenteditable. With trusted=True (default): trusted mouse click focuses the element
+        in-page (NO OS window activation), then Input.insertText / Input.dispatchKeyEvent inserts text with isTrusted=true."""
+        loc = self._locator_js(ref, selector, text_contains, index=index)
+        box = self._get_element_box(loc, wait_timeout=wait_timeout)
+
+        if trusted and box["visible"]:
+            # 1) Click into element via trusted CDP mouse events (sets DOM focus inside page, never activates window)
+            self._mouse_click_xy(box["x"], box["y"])
+            # 2) Select all existing text in this element only (Ctrl+A via Input domain with modifiers=2 for Control)
+            self.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17, "modifiers": 2})
+            self.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17, "modifiers": 0})
+            # 3) Insert text via Input.insertText (fires trusted input event, React-compatible)
+            self.call("Input.insertText", {"text": str(value)})
+            time.sleep(0.15)
+            # 4) Ensure change/blur event if React listens on change
+            self.evaluate(
+                "(() => { const el = (" + loc + "); if (el) { el.dispatchEvent(new Event('change', {bubbles:true})); } return el ? (el.value !== undefined ? el.value : el.textContent) : null; })()"
+            )
+            cur_val = self.evaluate(f"(() => {{ const el = ({loc}); return el ? (el.value !== undefined ? el.value : el.textContent) : null; }})()")
+            return {"ok": True, "method": "cdp_trusted_insertText", "value": cur_val}
+
+        # Native setter fallback (React-safe without focusing)
         expr = (
-            "(() => { " + js_find + " ;"
+            "(() => { const el = (" + loc + ");"
             "if (!el) return {ok: false, error: 'input element not found'};"
             "const tag = el.tagName.toLowerCase();"
             "if (el.isContentEditable) { el.textContent = " + json.dumps(value) + "; }"
@@ -236,48 +438,135 @@ class CdpSession:
             "}"
             "el.dispatchEvent(new Event('input', {bubbles: true}));"
             "el.dispatchEvent(new Event('change', {bubbles: true}));"
-            "return {ok: true, tag: tag, value: (el.value !== undefined ? el.value : el.textContent).slice(0, 120)};"
+            "return {ok: true, method: 'native_setter_events', value: (el.value !== undefined ? el.value : el.textContent)};"
             "})()"
         )
         res = self.evaluate(expr)
         time.sleep(0.2)
-        return res if isinstance(res, dict) else {"ok": False, "raw": res}
+        return res
 
-    def press_enter(self, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
-        """Trigger Enter key / form requestSubmit in page without OS focus."""
-        if selector:
-            expr = (
-                "(() => { const el = document.querySelector(" + json.dumps(selector) + ");"
-                "if (!el) return {ok: false, error: 'element not found'};"
-                "el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));"
-                "el.dispatchEvent(new KeyboardEvent('keyup', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));"
-                "const f = el.form;"
-                "if (f) { try { f.requestSubmit ? f.requestSubmit() : f.submit(); } catch (e) {} }"
-                "return {ok: true, method: 'KeyboardEvent+requestSubmit'};"
-                "})()"
-            )
+    def press_key(self, key: str, ref: Optional[str] = None, selector: Optional[str] = None,
+                  modifiers: int = 0, text: Optional[str] = None) -> Dict[str, Any]:
+        """Press a key (Enter, Tab, Escape, Backspace, ArrowDown, 'a', etc.) via CDP Input.dispatchKeyEvent (trusted events).
+        modifiers bitmask (CDP): Alt=1, Ctrl=2, Meta/Win=4, Shift=8."""
+        if ref or selector:
+            loc = self._locator_js(ref=ref, selector=selector)
+            box = self._get_element_box(loc, wait_timeout=3.0)
+            if box["visible"]:
+                self._mouse_click_xy(box["x"], box["y"])
+
+        key_map = {
+            "Enter": ("Enter", "Enter", 13, "\r"), "Escape": ("Escape", "Escape", 27, None),
+            "Tab": ("Tab", "Tab", 9, None), "Backspace": ("Backspace", "Backspace", 8, None),
+            "Delete": ("Delete", "Delete", 46, None), "ArrowDown": ("ArrowDown", "ArrowDown", 40, None),
+            "ArrowUp": ("ArrowUp", "ArrowUp", 38, None), "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, None),
+            "ArrowRight": ("ArrowRight", "ArrowRight", 39, None), "Home": ("Home", "Home", 36, None),
+            "End": ("End", "End", 35, None), "PageDown": ("PageDown", "PageDown", 34, None), "PageUp": ("PageUp", "PageUp", 33, None),
+            " ": (" ", "Space", 32, " "), "Space": (" ", "Space", 32, " "),
+        }
+        if key in key_map:
+            k, code, vk, txt = key_map[key]
+            params: Dict[str, Any] = {"type": "keyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers}
+            if txt and modifiers in (0, 8):
+                params["text"] = txt
+            self.call("Input.dispatchKeyEvent", params)
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers})
         else:
-            raise RuntimeError("press_enter requires selector")
+            # Single printable character or chord letter (e.g. 'a' with Ctrl)
+            ch = key[0]
+            vk = ord(ch.upper())
+            code = ("Key" + ch.upper()) if ch.isalpha() else ("Digit" + ch if ch.isdigit() else "")
+            down: Dict[str, Any] = {"type": "keyDown", "key": ch, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers}
+            if not (modifiers & 2):
+                down["text"] = text if text is not None else ch
+            self.call("Input.dispatchKeyEvent", down)
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": ch, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers})
+        time.sleep(0.25)
+        return {"ok": True, "method": "cdp_dispatchKeyEvent", "key": key, "modifiers": modifiers}
+
+    def press_enter(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
+        # Prefer trusted key press (with optional target element click first if ref/selector given)
+        if ref or selector:
+            return self.press_key("Enter", ref=ref, selector=selector)
+        if text_contains:
+            # Focus element in page without OS focus then dispatch keyboard event via CDP
+            loc = self._locator_js(text_contains=text_contains)
+            self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.click(); return !!el; }})()")
+            time.sleep(0.2)
+        return self.press_key("Enter")
+
+    def select_option(self, value: Optional[str] = None, label: Optional[str] = None, index: Optional[int] = None,
+                      ref: Optional[str] = None, selector: Optional[str] = None) -> Dict[str, Any]:
+        loc = self._locator_js(ref=ref, selector=selector)
+        self._get_element_box(loc, wait_timeout=5.0)
+        expr = (
+            "(() => { const el = (" + loc + ");"
+            "if (!el || el.tagName.toLowerCase() !== 'select') return {ok: false, error: 'target element is not a <select>'};"
+            "let opt = null;"
+            + (f"opt = Array.from(el.options).find(o => o.value === {json.dumps(value)});" if value is not None else "")
+            + (f"if (!opt) opt = Array.from(el.options).find(o => (o.textContent || '').trim().includes({json.dumps(label)}));" if label is not None else "")
+            + (f"if (!opt) opt = el.options[{int(index)}];" if index is not None else "")
+            + "if (!opt) return {ok: false, error: 'option not found'};"
+            "el.value = opt.value;"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return {ok: true, selected_value: el.value, selected_text: opt.textContent.trim()};"
+            "})()"
+        )
+        return self.evaluate(expr)
+
+    def hover(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
+        loc = self._locator_js(ref, selector, text_contains)
+        box = self._get_element_box(loc, wait_timeout=5.0)
+        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": box["x"], "y": box["y"], "button": "none"})
+        time.sleep(0.2)
+        return {"ok": True, "method": "cdp_mouseMoved", "coords": [round(box["x"], 1), round(box["y"], 1)]}
+
+    def upload_files(self, files: List[str], ref: Optional[str] = None, selector: Optional[str] = None) -> Dict[str, Any]:
+        """Attach local files to an <input type='file'> via DOM.setFileInputFiles — NEVER opens a native file dialog."""
+        abs_files = [os.path.abspath(f) for f in files]
+        for f in abs_files:
+            if not os.path.exists(f):
+                raise RuntimeError(f"File does not exist on disk: {f}")
+        loc = self._locator_js(ref=ref, selector=selector)
+        # Use Runtime.evaluate (without returnByValue) to get objectId of the input element
+        wrapped = (
+            "(() => { const _a = window.alert; window.alert = function(){}; try { return ("
+            + loc +
+            "); } finally { window.alert = _a; } })()"
+        )
+        res = self.call("Runtime.evaluate", {"expression": wrapped, "returnByValue": False})
+        remote = res.get("result", {})
+        if remote.get("subtype") == "null" or not remote.get("objectId"):
+            raise RuntimeError(f"File input element not found ({ref or selector})")
+        try:
+            self.call("DOM.setFileInputFiles", {"files": abs_files, "objectId": remote["objectId"]})
+        finally:
+            try:
+                self.call("Runtime.releaseObject", {"objectId": remote["objectId"]})
+            except Exception:
+                pass
+        time.sleep(0.3)
+        cnt = self.evaluate(f"(() => {{ const el = ({loc}); return el && el.files ? el.files.length : -1; }})()")
+        return {"ok": True, "method": "DOM.setFileInputFiles_no_dialog", "files": abs_files, "files_attached": cnt}
 
 
 def create_background_tab(url: str, cdp_url: Optional[str] = None) -> Dict[str, Any]:
-    """Create a NEW browser tab that never steals focus: Target.createTarget with background=True."""
+    """Create a new tab via Target.createTarget(background=True) — never focuses or activates any window."""
     browsers = discover_cdp_browsers(cdp_url)
     if not browsers:
         raise RuntimeError(f"No CDP debugging endpoint reachable at {cdp_url or DEFAULT_CDP_URLS}.")
     b = browsers[0]
-    ws_url = b["webSocketDebuggerUrl"]
-    if not ws_url:
-        ws_url = requests.get(b["cdp_url"] + "/json/version", timeout=5).json()["webSocketDebuggerUrl"]
+    ws_url = b["webSocketDebuggerUrl"] or requests.get(b["cdp_url"] + "/json/version", timeout=5).json()["webSocketDebuggerUrl"]
     with connect(ws_url, max_size=None, open_timeout=10) as ws:
-        ids = itertools.count(1)
-        msg_id = next(ids)
+        msg_id = 1
         ws.send(json.dumps({
             "id": msg_id,
             "method": "Target.createTarget",
             "params": {"url": url, "background": True, "newWindow": False},
         }))
-        while True:
+        deadline = time.time() + 10
+        while time.time() < deadline:
             resp = json.loads(ws.recv(timeout=10))
             if resp.get("id") == msg_id:
                 if "error" in resp:
@@ -286,3 +575,57 @@ def create_background_tab(url: str, cdp_url: Optional[str] = None) -> Dict[str, 
                 break
     time.sleep(0.5)
     return {"ok": True, "target_id": tid, "background": True, "url": url, "cdp_url": b["cdp_url"]}
+
+
+def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blank", headless: bool = False, user_data_dir: Optional[str] = None, minimized: bool = True) -> Dict[str, Any]:
+    """Start an Edge/Chrome instance with a CDP debugging port in the background.
+
+    Default: --start-minimized so it never pops into the user's face. Uses its own dedicated profile
+    directory (~/.bgwin-mcp/browser-profile) by default so it can run alongside the user's normal browser
+    without disturbing existing windows (Chromium 136+ requires a non-default --user-data-dir for CDP).
+    """
+    import subprocess
+    import socket
+
+    def _free_port(p: int) -> int:
+        if p:
+            return p
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    port = _free_port(port or 0)
+    if not user_data_dir:
+        user_data_dir = os.path.join(os.path.expanduser("~"), ".bgwin-mcp", "browser-profile")
+    os.makedirs(user_data_dir, exist_ok=True)
+
+    exe = None
+    for c in [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]:
+        if os.path.exists(c):
+            exe = c
+            break
+    if not exe:
+        raise RuntimeError("Edge or Chrome executable not found on this machine.")
+
+    args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={user_data_dir}", "--no-first-run", "--no-default-browser-check"]
+    if headless:
+        args.append("--headless=new")
+    elif minimized:
+        args.append("--start-minimized")
+    args.append(url or "about:blank")
+
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    cdp_url = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        time.sleep(0.2)
+        try:
+            if requests.get(cdp_url + "/json/version", timeout=1).status_code == 200:
+                return {"ok": True, "cdp_url": cdp_url, "port": port, "pid": proc.pid, "user_data_dir": user_data_dir, "headless": headless, "minimized": minimized and not headless}
+        except Exception:
+            pass
+    return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}

@@ -102,6 +102,17 @@ pip install -e .
 1. **原生应用（`strict_background=True`，默认开启）**：`act()` 只允许不发激活信号的策略（父窗口 `WM_COMMAND` 按钮、`ValuePattern.SetValue` / `WM_SETTEXT`、`PostMessage` 非激活点击/回车），禁用 `uia_invoke`、`BM_CLICK` 和物理鼠标输入；如果执行中前台窗口仍发生变化，结果里会明确给出 `strict_background_violation: true`。
 2. **浏览器网页（CDP 浏览器工具，100% 不弹窗）**：遇到 Chrome/Edge 窗口默认拦截原生窗口消息操作，引导使用 `browser_list_tabs`、`browser_new_tab`（`background=True` 后台开标签）、`browser_act`（导航、React 安全填表、点击、回车）、`browser_eval`。这些工具直接走浏览器内部的 DevTools 协议，**浏览器最小化也不会被激活到前台**。前提是浏览器带调试端口启动（`--remote-debugging-port=9222`），可用 `BGWIN_CDP_URLS` 指定地址。
 
+
+## 完整替代 Playwright 浏览器桥接：CDP 后台全家桶（无需扩展、无需手动点“连接”）
+
+只要浏览器带调试端口（`--remote-debugging-port=9222`）运行，就可以用下面这套原生内置工具替代 Playwright 扩展接管：
+
+- **`browser_snapshot`（快照 + 编号引用 `ref`）**：列出页面可交互元素（`e1`、`e2`… 编号、类型、标签文字、值、占位符、勾选状态、位置）+ 简短正文摘要。**绝不输出密码框的值**。拿到 `ref` 后直接在 `browser_act(ref='e5')` 使用，不用写 CSS 选择器。
+- **`isTrusted=true` 真实输入事件（且绝不激活窗口）**：点击和填表默认走 CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText`，配合 `Emulation.setFocusEmulationEnabled(True)`（会话连接时自动开启，只骗渲染器焦点、不碰系统窗口焦点）——即便标签页在后台或**浏览器整个窗口最小化**，所有事件也都是浏览器原生可信事件，兼容性接近真人操作，不触发 Windows 弹窗。
+- **文件上传（绝不弹系统选文件框）**：`browser_act(action='upload', ref=..., files=['C:\\path\\a.pdf'])` 直接调 `DOM.setFileInputFiles` 把文件塞进 `<input type="file">`，绕开 Windows 原生文件对话框。
+- **其余对标能力**：`<select>` 下拉框（`select`）、键盘快捷键（`key` + `modifiers` 位掩码 Ctrl=2/Shift=8/Alt=1）、双击/右键（`double`/`button`）、悬停（`hover`）、等待元素出现（自动轮询 `wait_timeout`）、同源 `iframe` 内元素识别、元素点击后结果断言（`expect_text` / `expect_url_contains`）。
+- **接不到当前浏览器怎么办？**：如果你的浏览器没开调试端口，`browser_launch_browser()` 会帮你**在后台起一个独立的、带调试端口的 Edge/Chrome 实例**（默认最小化或 `headless=True` 无头模式，使用独立 profile，不影响你现有的浏览器），返回 `cdp_url` 供 `browser_*` 工具使用。
+
 ## 许可证
 
 MIT License
