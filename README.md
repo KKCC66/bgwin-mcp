@@ -209,9 +209,17 @@ Being explicit so you pick the right tool for your job:
   - **Admin-elevated apps** when `bgwin-mcp` is running non-elevated (Windows UIPI).
 - **Recipe maintenance & coverage:** Built-in recipes currently cover WeChat 4.x (Qt-based client, relying on `chat_input_field` / `chat_message_list` `automation_id`s) and Windows Notepad. A WeChat client update that renames these IDs would require updating the recipe. We encourage community recipes for other apps.
 - **Non-idempotent actions:** With `expect` omitted, `ok: true` is `verified: false`. Even with `expect`, default `on_expect_failure='poll'` avoids re-firing clicks/keys, but you should always confirm target chats (`expected_chat`) and never automate high-stakes irreversible flows unattended.
-- **Performance:** UIA lookups (`uia_find`) use native UIA `FindAll` property conditions instead of materializing Python wrappers for entire UI trees (measured ~8–13x faster for lookups by `automation_id` (~38–58ms vs ~480–500ms on a Chromium UIA tree; comparable ~38ms for lookups by `control_type` alone because pywinauto also filters those in COM). Reproduce with `python benchmarks/bench_uia.py` on large Chromium/IDE trees), and `inspect_controls` returns a consistent dict `{controls: [...], count, truncated}`; `truncated` is `true` whenever either `max_items` or the 5000-node scan cap is hit. (Note: in 0.1.0–0.1.2 `inspect_controls` returned a raw list — updated to a stable dict in 0.2.0 for explicit truncation metadata.) Very deep custom UIA trees can still take hundreds of milliseconds on first query.
+- **Performance:** UIA lookups (`uia_find`) use native UIA `FindAll` property conditions instead of materializing Python wrappers for entire UI trees (faster for lookups by `automation_id` (pywinauto's `descendants()` materializes all nodes into Python first, whereas native `FindAll` filters in UIA). Reproduce exact numbers on your machine with `python benchmarks/bench_uia.py` on large Chromium/IDE trees), and `inspect_controls` returns a consistent dict `{controls: [...], count, truncated}`; `truncated` is `true` whenever either `max_items` or the 5000-node scan cap is hit. (Note: in 0.1.0–0.1.2 `inspect_controls` returned a raw list — updated to a stable dict in 0.2.0 for explicit truncation metadata.) Very deep custom UIA trees can still take hundreds of milliseconds on first query.
 
 ## Changelog
+
+### 0.2.2
+- Fix `NameError` when `BackgroundDesktop(verbose=True)` is used (`action`/`label` now passed into `_run_loop`).
+- Fix `run_recipe(allow_foreground=False)` not explicitly forbidding physical input when `BGWIN_ALLOW_FOREGROUND=1` (outer parameter is tri-state, default `None`).
+- Restore Win11 Notepad `RichEditD2DPT` class-name priority (native `cls` condition in `uia_find`) before falling back to generic Edit.
+- Fix `inspect_controls` docstring (`index` → `tree_order`), deduplicate README changelog headings, make `bench_uia.py` fail loudly on lookup errors instead of timing exceptions.
+
+### 0.2.1
 
 ### 0.2.1
 - `run_recipe` only injects `allow_foreground` when the target recipe signature accepts it (user-defined recipes with simple args never raise `TypeError`), and respects explicit `args['allow_foreground']`.
@@ -219,8 +227,6 @@ Being explicit so you pick the right tool for your job:
 - Reliability: focus sampler thread always cleaned up in `finally`, and started AFTER validating action parameters.
 - `inspect_controls` field `index` renamed to `tree_order` (0.2.0 used `index` which collided semantically with `target.index`) and documented clearly in `get_agent_guide`.
 - Consistent tuple return for `uia_list_controls(..., include_truncation_flag=True)` on sensitive windows; built-in WeChat/Notepad recipes use native `uia_find`; removed duplicate README changelog heading.
-
-### 0.2.0
 
 ### 0.2.0
 - Fix `run_recipe(..., allow_foreground=True)` raising `TypeError` (recipes now accept optional `allow_foreground`; master env lock still caps it).

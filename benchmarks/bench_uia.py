@@ -56,11 +56,11 @@ def main():
         vals = []
         for _ in range(a.rounds):
             t0 = time.perf_counter()
-            try:
-                uia_find(hwnd, spec)
-            except Exception:
-                pass
-            vals.append((time.perf_counter() - t0) * 1000)
+            t_run0 = time.perf_counter()
+            el = uia_find(hwnd, spec)
+            if el is None:
+                raise RuntimeError(f"Benchmark native lookup failed: uia_find returned None for {spec} — refusing to time a failed query.")
+            vals.append((time.perf_counter() - t_run0) * 1000)
         return statistics.median(vals), vals
 
     def bench_legacy_all(aid=None, ctype=None):

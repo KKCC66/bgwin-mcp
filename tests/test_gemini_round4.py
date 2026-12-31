@@ -31,9 +31,11 @@ def test_run_recipe_merges_args_allow_foreground_and_master_lock():
     server._desktop.register_recipe("_test_rec_kw", rec_with_kw)
     try:
         with mock.patch.object(server, "_allow_fg_default", True):
-            # outer default False should NOT clobber explicit args['allow_foreground']=True
-            r1 = json.loads(server.run_recipe("_test_rec_kw", 1, args={"allow_foreground": True}, allow_foreground=False))
+            # outer default None respects explicit args['allow_foreground']=True; explicit outer False overrides to False
+            r1 = json.loads(server.run_recipe("_test_rec_kw", 1, args={"allow_foreground": True}, allow_foreground=None))
             assert r1["allow_foreground"] is True, r1
+            r1b = json.loads(server.run_recipe("_test_rec_kw", 1, args={"allow_foreground": True}, allow_foreground=False))
+            assert r1b["allow_foreground"] is False, r1b
             # outer True explicit wins
             r2 = json.loads(server.run_recipe("_test_rec_kw", 1, args={}, allow_foreground=True))
             assert r2["allow_foreground"] is True, r2

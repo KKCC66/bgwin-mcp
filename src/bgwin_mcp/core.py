@@ -399,6 +399,8 @@ def _uia_find_native(hwnd: int, spec: Optional[Dict[str, Any]] = None, index: in
             ct_num = _control_type_num(t, uia)
             if ct_num is not None:
                 conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_ControlTypePropertyId, ct_num))
+        if s.get("cls"):
+            conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_ClassNamePropertyId, str(s["cls"])))
         aid = s.get("aid", s.get("auto_id"))
         if aid:
             conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_AutomationIdPropertyId, str(aid)))
@@ -543,6 +545,8 @@ def uia_find(hwnd: int, spec: Optional[Dict[str, Any]] = None, index: int = 0):
         cands = exact or part
     if not cands and name is None and not aid and t:
         cands = win.descendants(**kw)
+    if cls_filter:
+        cands = [e for e in cands if e.element_info.class_name == cls_filter]
     if idx >= len(cands):
         raise RuntimeError(f"No UIA control matched spec={spec} (index={idx}, matched={len(cands)})")
     return cands[idx]
@@ -1021,12 +1025,12 @@ class BackgroundDesktop:
                 return "<unknown>"
 
         try:
-            return self._run_loop(hwnd, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result)
+            return self._run_loop(hwnd, action, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result)
         finally:
             stop_event.set()
             sampler.join(timeout=0.3)
 
-    def _run_loop(self, hwnd, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result):
+    def _run_loop(self, hwnd, action, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result):
         attempts = []
         for name, fn in all_strats:
             att: Dict[str, Any] = {"strategy": name}

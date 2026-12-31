@@ -13,8 +13,9 @@ from ..core import post_key, uia_find, uia_window, user32
 
 def _find_notepad_edit(hwnd: int):
     from ..core import uia_find
-    # First Edit via native FindAll; Win11 Notepad's RichEditD2DPT is the first Edit in its UIA subtree.
-    el = uia_find(hwnd, {"type": "Edit"})
+    # Prefer Win11 Notepad's RichEditD2DPT via native class condition (avoids accidentally targeting search box Edit),
+    # then fall back to first Edit (classic Win10 Notepad).
+    el = uia_find(hwnd, {"type": "Edit", "cls": "RichEditD2DPT"}) or uia_find(hwnd, {"type": "Edit"})
     if el is not None:
         return el
     raise RuntimeError("Notepad edit control not found (is hwnd a Notepad window?)")

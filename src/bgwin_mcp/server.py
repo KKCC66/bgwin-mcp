@@ -95,7 +95,7 @@ def list_windows(title_contains: Optional[str] = None, exe_contains: Optional[st
 
 @mcp.tool()
 def inspect_controls(hwnd: int, max_items: int = 200) -> str:
-    """Get a compact list of UIA controls inside a window (works even when the window is minimized or covered by other windows). Returns index, type, name, automation_id (aid), value, and screen rect."""
+    """Get UIA controls inside a window (works when minimized or covered). Returns {controls: [{tree_order, type, name, aid, value, rect}], count, truncated}. Note: tree_order is dump position only — NEVER pass it as target.index in act(); target controls by aid or name."""
     ensure_platform()
     res = uia_list_controls(hwnd, max_items=max_items, include_truncation_flag=True)
     ctrls, trunc = res if isinstance(res, tuple) else (res, False)
@@ -193,7 +193,7 @@ def list_recipes() -> str:
 
 
 @mcp.tool()
-def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allow_foreground: bool = False) -> str:
+def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allow_foreground: Optional[bool] = None) -> str:
     """Run a built-in recipe by name on a target window hwnd. Pass recipe arguments in args (e.g. for wechat_send_current: {'text': '你好', 'expected_chat': '某群名称'})."""
     ensure_platform()
     import inspect as _inspect
@@ -208,11 +208,9 @@ def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allo
         params = _inspect.signature(fn).parameters
         accepts_kw = ("allow_foreground" in params) or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
         if accepts_kw:
-            # Merge: outer allow_foreground=True wins if master allows; explicit args['allow_foreground'] respected otherwise.
-            merged = args.get("allow_foreground")
-            if allow_foreground is True:
-                merged = True
-            if not _allow_fg_default and merged:
+            # Merge (tri-state): outer explicit True/False wins; when outer is None (default), respect args['allow_foreground'].
+            merged = args.get("allow_foreground") if allow_foreground is None else bool(allow_foreground)
+            if not _allow_fg_default:
                 merged = False  # master env lock caps physical input
             args["allow_foreground"] = merged
     try:
