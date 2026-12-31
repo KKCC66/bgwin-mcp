@@ -138,7 +138,7 @@ def test_allow_foreground_explicit_false_overrides_instance_true(fixture_window)
     # explicit None inherits instance True
     d._assert_physical_allowed({"allow_foreground": None})
     # physical strategy inside run() must refuse when allow_foreground=False
-    res = d.run(fixture_window, "key", vk=0x0D, strategies=["physical_key"], allow_foreground=False, settle=0.05)
+    res = d.run(fixture_window, "key", vk=0x0D, strategies=["physical_key"], allow_foreground=False, strict_background=False, settle=0.05)
     assert res["ok"] is False and len(res["attempts"]) == 1 and "disabled" in res["attempts"][0]["error"].lower()
 
 

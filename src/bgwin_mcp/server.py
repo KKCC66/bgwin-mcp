@@ -64,6 +64,7 @@ def get_agent_guide() -> str:
             "4. To click a button: call act(hwnd, action='invoke', target={'name': ..., 'type': 'Button'}, expect=...). If UIA Invoke fails or does nothing, it falls back to native HWND click messages.",
             "5. If UIA is empty or custom-drawn (games, DirectX, custom Qt): call get_annotated_screenshot(hwnd) to see numbered boxes on controls, or call get_screenshot(hwnd) and click with act(hwnd, action='click', x=..., y=..., img=True, target_window='child'). Coordinates are in screenshot pixels.",
             "6. For known apps, use list_recipes() and run_recipe(...) — recipes include safety prechecks (e.g. WeChat refuses to send if the open chat does not match expected_chat).",
+            "7. FOR BROWSER / WEB TASKS: NEVER use act() on browser HWNDs (Chromium activates on window messages/UIA Invoke). Use browser_list_tabs -> browser_act(action=navigate/fill/click/press_enter) or browser_eval via CDP — true background without focusing windows. By default native act() also runs with strict_background=True (blocks uia_invoke/BM_CLICK/physical input that focus windows).",
         ],
         "limitations": [
             "Windows only (Win10/11).",
@@ -137,11 +138,12 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
         target_window: str = "main", img: bool = True, right: bool = False,
         expect: Optional[Dict[str, Any]] = None, strategies: Optional[List[str]] = None,
         on_expect_failure: str = "poll", verify_timeout: float = 3.0, settle: float = 0.8,
-        allow_foreground: Optional[bool] = None) -> str:
+        allow_foreground: Optional[bool] = None, strict_background: Optional[bool] = None) -> str:
     """Perform a background action with automatic strategy fallback and optional Expect verification.
 
     action:
-      - 'invoke': click/invoke a UIA control (specify target={'name': '...', 'type': 'Button'} or {'aid': '...'}).
+      - 'invoke': click/invoke a control via non-activating WM_COMMAND to parent (note: uia_invoke fallback is disabled when strict_background=True).
+      For BROWSERS (Chrome/Edge/Firefox windows): do NOT use act() on browser windows — window messages/UIA Invoke on Chromium bring it to foreground. Use browser_list_tabs and browser_act (CDP) which never focus windows.
       - 'set_text': set text in a field (target={'aid': ...} or {'type': 'Edit', 'index': 0} or {'hwnd': child_hwnd}; value='text').
       - 'type_text': type characters via WM_CHAR into window (target_window, value='text').
       - 'click': post mouse click at coordinates (x, y; if img=True (default) x,y are screenshot pixel coords; target_window='main'|'child'|hwnd). Set right=True for right-click.
@@ -173,6 +175,7 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
         target_window=target_window, img=img, right=right, expect=expect,
         strategies=strategies, allow_foreground=resolved_allow,
         on_expect_failure=on_expect_failure, verify_timeout=verify_timeout, settle=settle,
+        strict_background=strict_background,
     )
     # Keep attempts compact for LLM context and never leak local temp paths to external chat logs
     for att in res.get("attempts", []):
@@ -216,6 +219,114 @@ def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allo
     try:
         res = _desktop.recipe(name, hwnd, **args)
         return _j(res)
+    except Exception as e:
+        return _j({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+# ---------------------------------------------------------------------------
+# Browser tools (CDP-based, 100% background — never focus or bring browser to front)
+# ---------------------------------------------------------------------------
+
+def _resolve_cdp_for_target(target_id: Optional[str], match_url: Optional[str], match_title: Optional[str], cdp_url: Optional[str]) -> str:
+    from .cdp import discover_cdp_browsers
+    if target_id:
+        from .cdp import list_page_targets
+        pages = list_page_targets(cdp_url)
+        p = next((p for p in pages if p["target_id"] == target_id), None)
+        if p:
+            return p["cdp_url"]
+    browsers = discover_cdp_browsers(cdp_url)
+    if not browsers:
+        raise RuntimeError(
+            f"No CDP debugging endpoint reachable (set BGWIN_CDP_URLS env var, or start Edge/Chrome with --remote-debugging-port=9222). "
+            f"Checked: {cdp_url or 'default ports (9222, 9223)'}"
+        )
+    return browsers[0]["cdp_url"]
+
+
+@mcp.tool()
+def browser_list_tabs(cdp_url: Optional[str] = None) -> str:
+    """List open browser tabs reachable via Chrome DevTools Protocol (CDP). Returns target_id, title, url. Pure HTTP read — never focuses or activates any browser window. Use this BEFORE browser_act to find target_id."""
+    ensure_platform()
+    from .cdp import list_page_targets
+    return _j(list_page_targets(cdp_url))
+
+
+@mcp.tool()
+def browser_new_tab(url: str, cdp_url: Optional[str] = None) -> str:
+    """Open a NEW background tab via CDP Target.createTarget(background=True). Guaranteed NOT to bring the browser window to the foreground or switch your active tab."""
+    ensure_platform()
+    from .cdp import create_background_tab
+    try:
+        return _j(create_background_tab(url, cdp_url=cdp_url))
+    except Exception as e:
+        return _j({"ok": False, "error": str(e)})
+
+
+@mcp.tool()
+def browser_act(action: str, target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None,
+                url: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None,
+                value: Optional[str] = None, expect_text: Optional[str] = None, cdp_url: Optional[str] = None) -> str:
+    """Perform an action on a browser page via CDP in TRUE background (no window activation, no mouse movement, works while browser is minimized or covered).
+
+    Target a tab with target_id (from browser_list_tabs), or match_url / match_title substring.
+    action:
+      - 'navigate': go to url (needs url). Never focuses the tab.
+      - 'fill': set input/textarea value (needs selector or text_contains + value; React-safe native setter + input/change events).
+      - 'click': DOM click (needs selector or text_contains to match button/link text). Avoids OS focus events entirely.
+      - 'press_enter': submit form or press Enter on element matching selector.
+      - 'get_info': return current url, title, and optional page text presence.
+
+    Verification: optional expect_text checks that the text appears in the page after action (ok=true only if found).
+    """
+    ensure_platform()
+    from .cdp import CdpSession
+    try:
+        import win32gui as _wg
+        with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
+            fg0 = _wg.GetForegroundWindow()
+            if action == "navigate":
+                if not url:
+                    return _j({"ok": False, "error": "navigate requires url"})
+                res = s.navigate(url)
+            elif action == "fill":
+                if value is None:
+                    return _j({"ok": False, "error": "fill requires value"})
+                res = s.fill(value, selector=selector, text_contains=text_contains)
+            elif action == "click":
+                res = s.click(selector=selector, text_contains=text_contains)
+            elif action == "press_enter":
+                res = s.press_enter(selector=selector)
+            elif action == "get_info":
+                res = {"ok": True}
+            else:
+                return _j({"ok": False, "error": f"unsupported browser action {action!r}"})
+
+            res["current"] = s.evaluate("({url: location.href, title: document.title})")
+            if expect_text:
+                found = bool(s.evaluate("document.body.innerText.includes(" + json.dumps(expect_text) + ")"))
+                res["expect_text"] = expect_text
+                res["expect_ok"] = found
+                res["verified"] = found
+                res["ok"] = bool(res.get("ok", True) and found)
+            else:
+                res["verified"] = bool(res.get("ok", False)) and action != "get_info"
+            res["fg_changed"] = (_wg.GetForegroundWindow() != fg0)
+            res["method"] = "cdp_no_window_focus"
+            return _j(res)
+    except Exception as e:
+        return _j({"ok": False, "error": f"{type(e).__name__}: {e}", "method": "cdp_no_window_focus"})
+
+
+@mcp.tool()
+def browser_eval(expression: str, target_id: Optional[str] = None, match_url: Optional[str] = None, match_title: Optional[str] = None, cdp_url: Optional[str] = None) -> str:
+    """Run a JavaScript expression in a specific browser tab via CDP Runtime.evaluate (returnByValue=True, JS alert/confirm dialogs suppressed so they never pop windows). Never focuses the browser window. Useful for reading page text, checking login state, or complex DOM interactions in the background."""
+    ensure_platform()
+    from .cdp import CdpSession
+    try:
+        with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
+            val = s.evaluate(expression)
+            return _j({"ok": True, "value": val})
     except Exception as e:
         return _j({"ok": False, "error": f"{type(e).__name__}: {e}"})
 

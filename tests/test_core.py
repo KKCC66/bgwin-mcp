@@ -70,7 +70,7 @@ def test_failed_expect_stops_without_refiring_and_denies_physical(fixture_window
         assert all(a["strategy"] != "physical_key" for a in res["attempts"])
 
         # 2) Explicit physical strategy is still refused by foreground lock
-        res2 = d.run(fixture_window, "key", vk=0x0D, strategies=["physical_key"],
+        res2 = d.run(fixture_window, "key", vk=0x0D, strategies=["physical_key"], strict_background=False,
                      expect={"kind": "title_contains", "value": "__NEVER_MATCH__"}, settle=0.05)
         phys = [a for a in res2["attempts"] if a["strategy"] == "physical_key"]
         assert res2["ok"] is False and len(phys) == 1 and "disabled" in phys[0]["error"].lower()

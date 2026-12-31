@@ -50,6 +50,7 @@ async def test_mcp_stdio_tools_and_wechat_safety(fixture_window, monkeypatch):
                 "vk": 13,
                 "strategies": ["physical_key"],
                 "allow_foreground": True,
+                "strict_background": False,
                 "expect": {"kind": "title_contains", "value": "__IMPOSSIBLE__"},
             })
             txt = "".join(getattr(c, "text", "") for c in r.content)

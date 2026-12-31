@@ -243,6 +243,21 @@ def resolve_target(hwnd: int, spec: Any = "main"):
     return [int(spec)]
 
 
+BROWSER_WINDOW_CLASSES = ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0", "MozillaWindowClass")
+
+# Strategies that do not intentionally call UIA Invoke / BM_CLICK / SetFocus / physical input
+STRICT_BACKGROUND_ALLOWED_STRATEGIES = {
+    "parent_wm_command",
+    "uia_valuepattern",
+    "WM_SETTEXT",
+    "postmessage_target",
+    "postmessage_all_children",
+    "WM_CHAR",
+    "post_key_target",
+    "post_key_both",
+}
+
+
 class CaptureError(RuntimeError):
     """Raised when PrintWindow cannot capture a window (e.g. minimized GPU/DirectX) and screen-grab fallback is disabled."""
 
@@ -906,7 +921,8 @@ class BackgroundDesktop:
             target_window: str = "main", expect: Optional[Dict[str, Any]] = None,
             strategies: Optional[List[str]] = None, img: bool = True, right: bool = False,
             settle: float = 0.8, allow_foreground: Optional[bool] = None, tag: str = "",
-            on_expect_failure: str = "poll", verify_timeout: float = 3.0) -> Dict[str, Any]:
+            on_expect_failure: str = "poll", verify_timeout: float = 3.0,
+            strict_background: Optional[bool] = None) -> Dict[str, Any]:
         """Execute an action with strategy fallback and post-action verification.
 
         Semantics of result fields:
@@ -928,6 +944,23 @@ class BackgroundDesktop:
                 "ok": False, "verified": False, "action": action, "strategy_used": None, "attempts": [],
                 "blocked": True,
                 "error": f"Target window {hwnd} title matches sensitive filter (password/credential/banking). Action refused.",
+                "fg_changed": False,
+            }
+        if strict_background is None:
+            strict_background = os.environ.get("BGWIN_STRICT_BACKGROUND", "1").strip().lower() not in ("0", "false", "no")
+
+        try:
+            win_cls = win32gui.GetClassName(hwnd)
+        except Exception:
+            win_cls = ""
+        if strict_background and win_cls in BROWSER_WINDOW_CLASSES:
+            return {
+                "ok": False, "verified": False, "action": action, "strategy_used": None, "attempts": [],
+                "blocked": True, "strict_background_blocked": True, "window_class": win_cls,
+                "error": (
+                    f"Window {hwnd} is a browser ({win_cls}). Sending mouse/key/UIA-Invoke messages to Chromium activates it. "
+                    "Use the CDP browser tools (browser_list_tabs, browser_act) instead — they operate inside the browser without focusing it."
+                ),
                 "fg_changed": False,
             }
         t0 = time.time()
@@ -969,6 +1002,8 @@ class BackgroundDesktop:
         if strategies:
             byname = {k: v for k, v in all_strats}
             all_strats = [(nm, byname[nm]) for nm in strategies if nm in byname]
+        if strict_background:
+            all_strats = [(nm, fn) for nm, fn in all_strats if nm in STRICT_BACKGROUND_ALLOWED_STRATEGIES]
 
         def _sample_loop():
             while not stop_event.is_set():
@@ -1006,6 +1041,8 @@ class BackgroundDesktop:
                 "fg_changed": bool(fg1 != fg0 or transient),
                 "fg_after": _redact_fg_title(fg1),
                 "fg_after_hwnd": int(fg1) if fg1 is not None else 0,
+                "strict_background": bool(strict_background),
+                "strict_background_violation": bool(strict_background and (fg1 != fg0 or transient)),
                 "fg_windows_seen": [
                     {"hwnd": h, "title": _redact_fg_title(h), "offset_s": fg_seen[h]}
                     for h in sorted(fg_seen, key=lambda k: fg_seen[k]) if h != int(fg0 or 0)

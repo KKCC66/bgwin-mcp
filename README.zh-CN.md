@@ -94,6 +94,14 @@ pip install -e .
 
 - `BGWIN_ALLOW_SCREEN_GRAB` 环境变量默认 `0`（禁止抓屏兜底）：设为 `1` 时 PrintWindow 失败才可能改抓屏幕像素（可能拍到目标窗口上方盖着的其他窗口，工具返回文字会明确警告 `SCREEN GRAB`）。
 
+
+## 真正的后台承诺：原生严格后台 + 浏览器 CDP 后台
+
+在浏览器上通过 Windows 窗口消息（回车、鼠标点击）或 UIA `Invoke()` 操作 Edge/Chrome，会被 Chromium 的 `WM_MOUSEACTIVATE` 自动激活弹到前台。为此本工具把「后台」拆成两条硬约束路线：
+
+1. **原生应用（`strict_background=True`，默认开启）**：`act()` 只允许不发激活信号的策略（父窗口 `WM_COMMAND` 按钮、`ValuePattern.SetValue` / `WM_SETTEXT`、`PostMessage` 非激活点击/回车），禁用 `uia_invoke`、`BM_CLICK` 和物理鼠标输入；如果执行中前台窗口仍发生变化，结果里会明确给出 `strict_background_violation: true`。
+2. **浏览器网页（CDP 浏览器工具，100% 不弹窗）**：遇到 Chrome/Edge 窗口默认拦截原生窗口消息操作，引导使用 `browser_list_tabs`、`browser_new_tab`（`background=True` 后台开标签）、`browser_act`（导航、React 安全填表、点击、回车）、`browser_eval`。这些工具直接走浏览器内部的 DevTools 协议，**浏览器最小化也不会被激活到前台**。前提是浏览器带调试端口启动（`--remote-debugging-port=9222`），可用 `BGWIN_CDP_URLS` 指定地址。
+
 ## 许可证
 
 MIT License

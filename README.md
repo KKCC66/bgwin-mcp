@@ -14,6 +14,8 @@ English | [简体中文](README.zh-CN.md)
 Unlike screenshot-and-click "computer use" tools that take over your screen:
 
 - **🖱️ Never moves your physical mouse by default.** Actions run via UI Automation (UIA) patterns and Win32 window messages (`PostMessage` / `SendMessage`). Physical mouse clicks and `SetForegroundWindow` are hard-locked off unless `BGWIN_ALLOW_FOREGROUND=1` and `allow_foreground=True`.
+- **🛡️ Strict background mode by default (`strict_background=True`).** Native `act()` refuses `uia_invoke`, `BM_CLICK`, and physical input that can activate windows, and reports `strict_background_violation` if focus moved anyway.
+- **🌐 True background browser tools via CDP (`browser_list_tabs`, `browser_new_tab`, `browser_act`, `browser_eval`).** Browser automation never sends Win32 mouse/key messages to browser HWNDs (which trigger Chromium activation). Instead it speaks the Chrome DevTools Protocol over WebSocket — works while the browser is minimized, never focuses tabs, uses React-safe native value setters, suppresses JS `alert`/`confirm` popups, and opens new tabs with `Target.createTarget(background: true)`.
 - **🪟 Background capture & focus tracking.** Window messages never need foreground focus, and screenshots use `PrintWindow` so covered windows can be captured. *Honesty note:* "no physical mouse" is distinct from "guaranteed zero focus changes" — some apps' UIA Invoke handlers activate their own window when invoked. Every result reports `fg_changed` across the entire action, and built-in recipes avoid UIA `set_focus()`.
 - **🔁 Optional self-verifying action loop (`expect`).** Pass an `expect` condition to actions to get real verification (`verified: true` only when the condition passes). Without `expect`, `ok: true` only means the message was dispatched without error (`verified: false`). To avoid duplicate side effects (double-sends, repeated deletes), once a strategy executes without raising an error, expect failure triggers read-only polling rather than re-firing clicks/keys (`on_expect_failure='poll'`).
 - **🧠 Works with text-only AND vision models.**
@@ -143,6 +145,10 @@ Yes. By default tools return JSON text. Calling `get_agent_guide()` teaches mode
 | `inspect_controls` | Dict `{controls, count, truncated}` of UIA controls (works while minimized/occluded). Each item has `name`, `aid`, `type`, `value`, `rect`, and `tree_order` (dump position — **do not** pass `tree_order` as `target.index`; use `aid`/`name` or the 0-based match index). |
 | `get_screenshot` | Window capture via `PrintWindow` (works even when covered by other windows). |
 | `get_annotated_screenshot` | Set-of-Marks image with numbered boxes on interactive controls + legend JSON for vision models. |
+| `browser_list_tabs` | List tabs exposed over CDP (`target_id`, title, url) via pure HTTP — never focuses any window. |
+| `browser_new_tab` | Open a background tab via CDP `Target.createTarget(background=True)` — never brings the browser to front. |
+| `browser_act` | Act on a browser tab via CDP: `navigate`, `fill` (React-safe), `click`, `press_enter`, `get_info`, with optional `expect_text` verification. Never focuses the browser. |
+| `browser_eval` | Evaluate JS in a tab via CDP (`returnByValue=True`, `alert`/`confirm` suppressed). Never focuses the browser. |
 | `act` | Verified action runner: `invoke`, `set_text`, `type_text`, `click` (screenshot coords), `key` (VK codes). Automatic strategy fallback + `expect` verification. |
 | `list_recipes` / `run_recipe` | Discover and run verified app-specific recipes. |
 
@@ -181,6 +187,8 @@ d.register_recipe("my_erp_export", my_erp_export)
 | `BGWIN_ALLOW_FOREGROUND` | `0` (hard-locked off) | Master switch for physical mouse / SetForegroundWindow. When `0`, even `allow_foreground=True` in tool args is refused. When `1`, a per-call `allow_foreground=False` still forbids physical input for that specific call. |
 | `BGWIN_EVIDENCE_DIR` | `%TEMP%\bgwin-mcp\evidence` | Directory where before/after screenshots of actions are stored for debugging. |
 | `BGWIN_ALLOW_SCREEN_GRAB` | `0` (disabled) | If `1`, `capture_window` may fall back to grabbing screen pixels when `PrintWindow` fails. **Privacy warning:** the grabbed region may contain other windows covering the target. Even when enabled, screenshot tool output explicitly warns `SCREEN GRAB` instead of claiming `PrintWindow` success. |
+| `BGWIN_STRICT_BACKGROUND` | `1` (on) | Native `act()`/`run()` only uses strategies that do not call UIA Invoke, BM_CLICK, or physical input, and blocks window-message actions on browser HWNDs (guiding to CDP tools instead). Set `0` to restore legacy strategy routing. |
+| `BGWIN_CDP_URLS` | `http://127.0.0.1:9222,http://127.0.0.1:9223` | Comma-separated CDP debugging endpoints probed by the `browser_*` tools. Start Edge/Chrome with `--remote-debugging-port=9222` (Chromium 136+ requires a non-default `--user-data-dir`). |
 
 - **UIPI boundary:** Non-elevated `bgwin-mcp` cannot send input to elevated (Administrator) apps. This is a Windows security feature, not a bug.
 - **Sensitive window filter:** By default `bgwin-mcp` hides and blocks screenshots/inspection of windows whose titles contain password, credential, or online-banking keywords (and UIA password fields have `IsPassword` redacted). Extend your own blocked keywords via `BGWIN_EXTRA_SENSITIVE_TITLES` (semicolon-separated).
