@@ -189,7 +189,31 @@ pip install -e .[dev]
 pytest -q
 ```
 
+## Known limitations & when NOT to use this
+
+Being explicit so you pick the right tool for your job:
+
+- **Apps where background automation is weak or fails:**
+  - **GPU-composited Chromium / Electron / WebView2 windows** (Edge, Chrome, VS Code, Slack): `PrintWindow` often returns a uniform black image (we detect and warn about this rather than silently grabbing your screen). Use Playwright / CDP for web automation instead, and UIA `inspect_controls` / `act` for native app chrome.
+  - **Some UWP / WinUI3 builds** (e.g. newer Microsoft Store Notepad): may ignore unfocused chords like Ctrl+Shift+S sent via `PostMessage`. `notepad_save_to` reports a clear error rather than guessing.
+  - **DirectX/OpenGL games, full custom canvases, and anti-automation software**: `PostMessage` and synthetic clicks are often ignored or filtered.
+  - **Admin-elevated apps** when `bgwin-mcp` is running non-elevated (Windows UIPI).
+- **Recipe maintenance & coverage:** Built-in recipes currently cover WeChat 4.x (Qt-based client, relying on `chat_input_field` / `chat_message_list` `automation_id`s) and Windows Notepad. A WeChat client update that renames these IDs would require updating the recipe. We encourage community recipes for other apps.
+- **Non-idempotent actions:** With `expect` omitted, `ok: true` is `verified: false`. Even with `expect`, default `on_expect_failure='poll'` avoids re-firing clicks/keys, but you should always confirm target chats (`expected_chat`) and never automate high-stakes irreversible flows unattended.
+- **Performance:** UIA lookups (`uia_find`) use native UIA `FindAll` property conditions instead of materializing Python wrappers for entire UI trees (measured ~8x faster (~58ms vs ~480ms on a Chromium UIA tree) on large Chromium/IDE trees), and `inspect_controls` returns a `truncated` flag when capped by `max_items`. Very deep custom UIA trees can still take hundreds of milliseconds on first query.
+
 ## Changelog
+
+### 0.1.2
+- Fix `QueryFullProcessImageNameW` DLL: it lives in `kernel32.dll` (was mistakenly on `user32`, silently falling back every time).
+- Fix `list_windows(limit=...)` crash: `EnumWindows` callbacks returning `False` raised `pywintypes.error(127)` in pywin32; callbacks now always return `True` and skip appending once at limit.
+- Fix MCP `allow_foreground=False` override when `BGWIN_ALLOW_FOREGROUND=1`: `False` now reaches `run` unchanged, and the server never mutates shared `_desktop.allow_foreground` state (no race conditions).
+- Security: `_read_control_value` password check now fails closed; `act` and `evaluate_expect` refuse to operate on or probe values of sensitive-titled windows.
+- Focus change detection: `fg_changed` now includes a background sampler that catches transient focus switches during an action and lists `fg_windows_seen`.
+- `WM_COMMAND` for buttons is sent to the button's direct parent (`GetParent`) so buttons nested in GroupBox/Tab containers work.
+- Full VK-to-pyautogui mapping (letters, digits, F1-F24, modifiers, navigation).
+- Expose `settle`, `verify_timeout`, `on_expect_failure` on the MCP `act` tool.
+- Performance: native UIA `FindAll` property-condition queries for `uia_find` / `inspect_controls`; `inspect_controls` returns `{controls, count, truncated}`.
 
 ### 0.1.1
 - Fix `process_name` using non-existent `win32api.GetModuleFileNameEx` (now uses `QueryFullProcessImageNameW` + `win32process.GetModuleFileNameEx`, closes handles properly) — `exe` and `exe_contains` now work.

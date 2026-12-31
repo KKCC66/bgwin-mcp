@@ -190,31 +190,31 @@ def test_capture_is_not_blank_black(fixture_window):
 # ---------------------------------------------------------------------------
 
 def test_password_check_is_fail_closed(fixture_window):
-    """If querying CurrentIsPassword throws on an Edit, value must be suppressed."""
-    fake_el = mock.MagicMock()
-    info = mock.MagicMock()
-    info.name = "secret"
-    info.control_type = "Edit"
-    info.automation_id = "pwd"
-    r = mock.MagicMock(left=0, top=0, right=10, bottom=10)
-    info.rectangle = r
-    # CurrentIsPassword raises -> must be treated as password
+    """If querying CurrentIsPassword throws on an Edit, value must be suppressed (native FindAll path)."""
     class RaiseOnAccess:
+        CurrentName = "secret"
+        CurrentControlType = 50004  # Edit
+        CurrentAutomationId = "pwd"
+        CurrentBoundingRectangle = mock.MagicMock(left=0, top=0, right=10, bottom=10)
         @property
         def CurrentIsPassword(self):
             raise RuntimeError("COM property unavailable")
 
-    info.element = RaiseOnAccess()
-    fake_el.element_info = info
-    fake_el.get_value.return_value = "SUPER_SECRET_VALUE"
-
+    fake_arr = mock.MagicMock()
+    fake_arr.Length = 1
+    fake_arr.GetElement.return_value = RaiseOnAccess()
+    root = mock.MagicMock()
+    root.FindAll.return_value = fake_arr
     fake_win = mock.MagicMock()
-    fake_win.descendants.return_value = [fake_el]
+    fake_win.element_info.element = root
+
     with mock.patch("bgwin_mcp.core.is_sensitive_window", return_value=False), \
          mock.patch("bgwin_mcp.core.uia_window", return_value=fake_win):
-        ctrls = uia_list_controls(fixture_window)
+        with mock.patch("pywinauto.controls.uiawrapper.UIAWrapper") as mock_wrap:
+            mock_wrap.return_value.get_value.return_value = "SUPER_SECRET_VALUE"
+            ctrls = uia_list_controls(fixture_window)
     assert ctrls[0]["value"] is None, f"password value leaked on fail-open: {ctrls[0]}"
-    assert fake_el.get_value.call_count == 0
+    assert ctrls[0]["name"] == "<password field>"
 
 
 # ---------------------------------------------------------------------------

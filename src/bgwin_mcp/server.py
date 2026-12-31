@@ -97,7 +97,9 @@ def list_windows(title_contains: Optional[str] = None, exe_contains: Optional[st
 def inspect_controls(hwnd: int, max_items: int = 200) -> str:
     """Get a compact list of UIA controls inside a window (works even when the window is minimized or covered by other windows). Returns index, type, name, automation_id (aid), value, and screen rect."""
     ensure_platform()
-    return _j(uia_list_controls(hwnd, max_items=max_items))
+    res = uia_list_controls(hwnd, max_items=max_items, include_truncation_flag=True)
+    ctrls, trunc = res if isinstance(res, tuple) else (res, False)
+    return _j({"controls": ctrls, "count": len(ctrls), "truncated": trunc})
 
 
 @mcp.tool()
@@ -130,6 +132,7 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
         x: Optional[float] = None, y: Optional[float] = None, vk: Optional[int] = None, count: int = 1,
         target_window: str = "main", img: bool = True, right: bool = False,
         expect: Optional[Dict[str, Any]] = None, strategies: Optional[List[str]] = None,
+        on_expect_failure: str = "poll", verify_timeout: float = 3.0, settle: float = 0.8,
         allow_foreground: Optional[bool] = None) -> str:
     """Perform a background action with automatic strategy fallback and optional Expect verification.
 
@@ -151,23 +154,22 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
       - 'Background' means no physical mouse movement and no SetForegroundWindow calls from bgwin-mcp. Note that Windows itself or target apps' UIA Invoke handlers may still bring a window to the foreground; every result reports `fg_changed` (measured across the whole action).
       - `expect` is optional, and `ok` WITHOUT `expect` only means a message was dispatched without throwing (`verified` will be False). Supply `expect` to get real verification (`verified=True` only when expect passes).
       - Non-idempotent safety: once a strategy runs without throwing, expect failure defaults to read-only polling (`on_expect_failure='poll'`) and will NOT fire the click/key again, preventing duplicate messages.
+    Timing params: `settle` (initial wait after sending before checking, default 0.8s), `verify_timeout` (max poll time when expect fails, default 3.0s), `on_expect_failure` ('poll' default = never re-fire; 'retry_strategies' = legacy fallback, only for idempotent actions).
     """
     ensure_platform()
     if action not in ("invoke", "set_text", "type_text", "click", "key"):
         return _j({"ok": False, "error": f"Unknown action {action!r}"})
-    # Hard safety lock at the MCP boundary: the model cannot turn on physical input on its own.
-    if allow_foreground and not _allow_fg_default:
-        allow_foreground = False
-        # Force deny even inside strategies by temporarily disabling desktop.allow_foreground below.
-    prev_allow = _desktop.allow_foreground
-    if not _allow_fg_default:
-        _desktop.allow_foreground = False
+    # Pure per-call resolution — never mutates global _desktop state (thread-safe, honors explicit False).
+    # _allow_fg_default (env BGWIN_ALLOW_FOREGROUND) is a MASTER CAP:
+    #   - if master is False: only False reaches run (physical input always blocked)
+    #   - if master is True:  None -> uses instance default (True), True -> True, False -> explicitly False (forbids physical input)
+    resolved_allow = allow_foreground if _allow_fg_default else False
     res = _desktop.run(
         hwnd, action, target=target, value=value, x=x, y=y, vk=vk, count=count,
         target_window=target_window, img=img, right=right, expect=expect,
-        strategies=strategies, allow_foreground=(allow_foreground if (_allow_fg_default and allow_foreground is True) else (None if _allow_fg_default else False)),
+        strategies=strategies, allow_foreground=resolved_allow,
+        on_expect_failure=on_expect_failure, verify_timeout=verify_timeout, settle=settle,
     )
-    _desktop.allow_foreground = prev_allow
     # Keep attempts compact for LLM context and never leak local temp paths to external chat logs
     for att in res.get("attempts", []):
         att.pop("before_png", None)

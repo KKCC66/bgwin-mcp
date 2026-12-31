@@ -115,22 +115,26 @@ def ensure_valid_window(hwnd: int) -> None:
         raise ValueError(f"Invalid or closed window handle (hwnd={hwnd}). Call list_windows to get fresh handles.")
 
 
+kernel32 = ctypes.windll.kernel32
+kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+
+
 def process_name(pid: int) -> str:
     """Return executable basename (e.g. 'msedge.exe') for a PID, or '?' only if all Win32 queries fail.
-    Uses PROCESS_QUERY_LIMITED_INFORMATION (0x1000) so protected/system processes can still be named,
-    and always closes the process handle."""
+    Primary path: kernel32.QueryFullProcessImageNameW with PROCESS_QUERY_LIMITED_INFORMATION (0x1000),
+    which works for most protected/elevated processes too; closes handle in finally."""
     import win32api
     if not pid:
         return "?"
-    # Primary: QueryFullProcessImageNameW (works with PROCESS_QUERY_LIMITED_INFORMATION, no module enum needed)
     h = None
     try:
         h = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        user32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p, ctypes.POINTER(_wt.DWORD)]
-        user32.QueryFullProcessImageNameW.restype = ctypes.c_int
-        p = _query_full_image_name(h)
-        if p:
-            return os.path.basename(p)
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(1024)
+        ok = kernel32.QueryFullProcessImageNameW(int(h), 0, buf, ctypes.byref(size))
+        if ok and buf.value:
+            return os.path.basename(buf.value)
     except Exception:
         pass
     finally:
@@ -139,7 +143,7 @@ def process_name(pid: int) -> str:
                 win32api.CloseHandle(h)
             except Exception:
                 pass
-    # Fallback: win32process.GetModuleFileNameEx (NOT win32api — pywin32 exposes it in win32process)
+    # Fallback: win32process.GetModuleFileNameEx with PROCESS_QUERY_INFORMATION
     h = None
     try:
         h = win32api.OpenProcess(0x0400, False, pid)  # PROCESS_QUERY_INFORMATION
@@ -157,31 +161,25 @@ def process_name(pid: int) -> str:
     return "?"
 
 
-import ctypes.wintypes as _wt
-
-
-def _query_full_image_name(h):
-    buf = ctypes.create_unicode_buffer(1024)
-    size = _wt.DWORD(1024)
-    ok = user32.QueryFullProcessImageNameW(int(h), 0, buf, ctypes.byref(size))
-    return buf.value if ok else None
-
-
 def list_windows(pid: Optional[int] = None, include_hidden: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
     ensure_platform()
+    if limit <= 0:
+        return []
     res: List[Dict[str, Any]] = []
 
     def cb(h, _):
+        # Never return False from pywin32 EnumWindows callback: pywin32 raises error(127) when cb returns False.
+        # Always return True (or None) and simply skip adding once limit is reached.
         if len(res) >= limit:
-            return False
+            return True
         if not include_hidden and not win32gui.IsWindowVisible(h):
-            return
+            return True
         _, p = win32process.GetWindowThreadProcessId(h)
         if pid is not None and p != pid:
-            return
+            return True
         t = win32gui.GetWindowText(h)
         if not t and not include_hidden:
-            return
+            return True
         ex = win32gui.GetWindowLong(h, win32con.GWL_EXSTYLE)
         res.append({
             "hwnd": h,
@@ -194,6 +192,7 @@ def list_windows(pid: Optional[int] = None, include_hidden: bool = False, limit:
             "minimized": bool(win32gui.IsIconic(h)),
             "topmost": bool(ex & win32con.WS_EX_TOPMOST),
         })
+        return True
 
     win32gui.EnumWindows(cb, None)
     return res
@@ -365,64 +364,166 @@ def uia_window(hwnd: int):
     return app.window(handle=hwnd)
 
 
-def uia_list_controls(hwnd: int, max_items: int = 300) -> List[Dict[str, Any]]:
-    """Return a compact, LLM-friendly list of UIA controls with stable indices for this call."""
+def _get_uia_iuia():
+    from pywinauto.uia_defines import IUIA
+    return IUIA()
+
+
+def _control_type_num(type_name: str, uia) -> Optional[int]:
+    return uia.known_control_types.get(type_name) or uia.known_control_types.get(type_name.lower()) if type_name in uia.known_control_types else next(
+        (v for k, v in uia.known_control_types.items() if k.lower() == type_name.lower()), None
+    )
+
+
+def _uia_find_native(hwnd: int, spec: Optional[Dict[str, Any]] = None, index: int = 0, all_matches: bool = False):
+    """Query UIA via native COM FindAll (property conditions) instead of building Python wrappers for every node
+    in a huge UIA tree. Returns pywinauto UIAWrapper(s) or None/list. Falls back to python search on COM error."""
+    from pywinauto.uia_element_info import UIAElementInfo
+    from pywinauto.controls.uiawrapper import UIAWrapper
+
+    spec = spec or {}
+    win = uia_window(hwnd)
+    root_el = win.element_info.element
+    uia = _get_uia_iuia()
+    dll = uia.UIA_dll
+
+    def cond_for(s):
+        conds = []
+        t = s.get("type")
+        if t:
+            ct_num = _control_type_num(t, uia)
+            if ct_num is not None:
+                conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_ControlTypePropertyId, ct_num))
+        aid = s.get("aid", s.get("auto_id"))
+        if aid:
+            conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_AutomationIdPropertyId, str(aid)))
+        name = s.get("name")
+        if name is not None and not spec.get("_substring_only"):
+            conds.append(uia.iuia.CreatePropertyCondition(dll.UIA_NamePropertyId, str(name)))
+        if not conds:
+            return None
+        if len(conds) == 1:
+            return conds[0]
+        return uia.iuia.CreateAndCondition(conds[0], conds[1]) if len(conds) == 2 else uia.iuia.CreateAndConditionFromArray(conds)
+
+    tree_scope_desc = dll.TreeScope_Descendants
+    c = cond_for(spec)
+    raw_items = []
+    if c is not None:
+        try:
+            arr = root_el.FindAll(tree_scope_desc, c)
+            raw_items = [arr.GetElement(i) for i in range(arr.Length)]
+        except Exception:
+            raw_items = []
+
+    # Fallback to substring name match or broader search when exact condition found nothing
+    if not raw_items and spec.get("name") is not None:
+        s2 = dict(spec)
+        s2.pop("name", None)
+        c2 = cond_for(s2)
+        try:
+            arr = root_el.FindAll(tree_scope_desc, c2) if c2 is not None else root_el.FindAll(tree_scope_desc, uia.iuia.CreateTrueCondition())
+            needle = str(spec["name"])
+            for i in range(arr.Length):
+                raw = arr.GetElement(i)
+                try:
+                    nm = raw.CurrentName
+                except Exception:
+                    nm = None
+                if nm and needle in nm:
+                    raw_items.append(raw)
+        except Exception:
+            pass
+    elif not raw_items and (spec.get("aid") or spec.get("type")) and c is None:
+        pass
+
+    wrappers = [UIAWrapper(UIAElementInfo(raw)) for raw in raw_items]
+    if all_matches:
+        return wrappers
+    idx = spec.get("index", index)
+    if idx >= len(wrappers):
+        return None
+    return wrappers[idx]
+
+
+def uia_list_controls(hwnd: int, max_items: int = 300, include_truncation_flag: bool = False) -> List[Dict[str, Any]]:
+    """Return a compact list of UIA controls. Uses native UIA property filtering where possible so it doesn't
+    build Python wrappers for thousands of layout panes in Chromium/IDE trees."""
     if is_sensitive_window(hwnd):
         return [{"blocked": True, "reason": "Window title matches sensitive/credential filter (BGWIN)."}]
     out: List[Dict[str, Any]] = []
+    truncated = False
     try:
         win = uia_window(hwnd)
-        for i, el in enumerate(win.descendants()):
-            if len(out) >= max_items:
-                break
+        uia = _get_uia_iuia()
+        dll = uia.UIA_dll
+        root_el = win.element_info.element
+        # Only request meaningful leaf/element control types (skip pure layout Containers/Panes with no name via name check)
+        arr = root_el.FindAll(dll.TreeScope_Descendants, uia.iuia.CreateTrueCondition())
+        n_total = arr.Length
+        raw_items = [arr.GetElement(i) for i in range(min(n_total, 5000))]
+        processed = 0
+        from pywinauto.uia_element_info import UIAElementInfo
+        from pywinauto.controls.uiawrapper import UIAWrapper
+        for raw in raw_items:
+            processed += 1
             try:
-                info = el.element_info
-                nm = info.name or ""
-                ct = info.control_type or ""
-                aid = info.automation_id or ""
+                nm = raw.CurrentName or ""
+                ct_num = raw.CurrentControlType
+                ct = uia.known_control_type_ids.get(ct_num, str(ct_num))
+                aid = raw.CurrentAutomationId or ""
                 if not nm and ct in ("Pane", "Custom", "Group"):
                     continue
-                r = info.rectangle
+                # Only materialize a Python wrapper when we actually need get_value()
+                r = raw.CurrentBoundingRectangle
                 rect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
                 val = None
-                # Fail-CLOSED password check: if querying IsPassword fails on an editable control, treat as password.
                 is_pwd = False
                 try:
-                    is_pwd = bool(info.element.CurrentIsPassword)
+                    is_pwd = bool(raw.CurrentIsPassword)
                 except Exception:
                     is_pwd = (ct in ("Edit", "Document", "ComboBox"))
                 if is_pwd:
-                    nm = "<password field>" if not nm else nm
+                    nm = "<password field>"
                 if ct in ("Edit", "ComboBox", "Spinner", "Document"):
                     try:
-                        val = None if is_pwd else el.get_value()
+                        if not is_pwd:
+                            el = UIAWrapper(UIAElementInfo(raw))
+                            val = el.get_value()
                     except Exception:
                         val = None
                 out.append({
-                    "index": i,
+                    "index": processed - 1,
                     "type": ct,
                     "name": nm[:120],
                     "aid": aid,
                     "rect": rect,
                     "value": (val[:80] if isinstance(val, str) else val),
                 })
+                if len(out) >= max_items:
+                    truncated = (processed < len(raw_items)) or (n_total > processed)
+                    break
             except Exception:
                 continue
     except Exception as e:
         out.append({"error": str(e)})
+    if include_truncation_flag and out and "rect" in out[0]:
+        return out, truncated
     return out
 
 
 def uia_find(hwnd: int, spec: Optional[Dict[str, Any]] = None, index: int = 0):
+    res = _uia_find_native(hwnd, spec, index=index, all_matches=False)
+    if res is not None:
+        return res
+    # Last resort fallback to pywinauto python traversal (handles odd COM edge cases)
     spec = spec or {}
     win = uia_window(hwnd)
     t = spec.get("type")
     name = spec.get("name")
     aid = spec.get("aid", spec.get("auto_id"))
     idx = spec.get("index", index)
-    kw = {}
-    if t:
-        kw["control_type"] = t
+    kw = {"control_type": t} if t else {}
     cands = []
     if aid:
         cands = [e for e in win.descendants(**kw) if e.element_info.automation_id == aid]
@@ -487,6 +588,9 @@ def som_screenshot(hwnd: int, out_path: str, max_marks: int = 150, interactive_o
 # ---------------------------------------------------------------------------
 
 def _read_control_value(hwnd: int, target_spec: Optional[Dict[str, Any]]) -> Optional[str]:
+    # Block reading from sensitive-titled windows unless explicitly allowed by env
+    if is_sensitive_window(hwnd):
+        return None
     target_spec = target_spec or {}
     if target_spec.get("hwnd"):
         ch = int(target_spec["hwnd"])
@@ -496,12 +600,14 @@ def _read_control_value(hwnd: int, target_spec: Optional[Dict[str, Any]]) -> Opt
         return buf.raw.decode("utf-16-le", errors="ignore").split("\x00")[0]
     try:
         el = uia_find(hwnd, target_spec)
-        # Never read value from a password field during verification
+        # Fail-CLOSED password check: if CurrentIsPassword query throws, treat as password and return None.
+        is_pwd = True
         try:
-            if bool(el.element_info.element.CurrentIsPassword):
-                return None
+            is_pwd = bool(el.element_info.element.CurrentIsPassword)
         except Exception:
-            pass
+            is_pwd = True
+        if is_pwd:
+            return None
         v = el.get_value()
         if v is not None:
             return v
@@ -511,6 +617,9 @@ def _read_control_value(hwnd: int, target_spec: Optional[Dict[str, Any]]) -> Opt
 
 
 def evaluate_expect(hwnd: int, expect: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
+    # Sensitive windows (password/banking titles) never have values or text read via expect probes
+    if is_sensitive_window(hwnd) and expect and expect.get("kind") not in (None, "none", "window_gone"):
+        return False, f"Blocked: window {hwnd} matches sensitive filter; content inspection refused."
     if not expect or expect.get("kind") in (None, "none"):
         return True, "NOT VERIFIED (no expect condition provided)"
     kind = expect["kind"]
@@ -531,14 +640,24 @@ def evaluate_expect(hwnd: int, expect: Optional[Dict[str, Any]]) -> Tuple[bool, 
         found_in_title = needle in t
         found_in_uia = []
         try:
-            win = uia_window(hwnd)
-            for ct in ("ListItem", "Text", "Button"):
-                for it in win.descendants(control_type=ct)[:300]:
-                    nm = it.element_info.name or ""
+            # Native FindAll scoped to Text/ListItem/Button instead of walking full tree in Python
+            uia = _get_uia_iuia()
+            dll = uia.UIA_dll
+            root_el = uia_window(hwnd).element_info.element
+            for ct_name in ("ListItem", "Text", "Button"):
+                ct_num = _control_type_num(ct_name, uia)
+                c = uia.iuia.CreatePropertyCondition(dll.UIA_ControlTypePropertyId, ct_num)
+                arr = root_el.FindAll(dll.TreeScope_Descendants, c)
+                for i in range(min(arr.Length, 300)):
+                    try:
+                        nm = arr.GetElement(i).CurrentName or ""
+                    except Exception:
+                        nm = ""
                     if needle in nm:
                         found_in_uia.append(nm[:80])
-                        if len(found_in_uia) >= 3:
-                            break
+                        break
+                if found_in_uia:
+                    break
         except Exception:
             pass
         ok = found_in_title or bool(found_in_uia)
@@ -547,6 +666,31 @@ def evaluate_expect(hwnd: int, expect: Optional[Dict[str, Any]]) -> Tuple[bool, 
         ok = bool(expect["fn"]({"hwnd": hwnd}))
         return ok, "custom callable evaluated"
     return False, f"unsupported expect kind {kind!r}"
+
+
+# Complete VK -> pyautogui name mapping (letters, digits, F-keys, modifiers, navigation, etc.)
+def vk_to_pyautogui_name(vk: int) -> Optional[str]:
+    special = {
+        0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x13: "pause", 0x14: "capslock",
+        0x1B: "esc", 0x20: "space", 0x21: "pgup", 0x22: "pgdn", 0x23: "end", 0x24: "home",
+        0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2D: "insert", 0x2E: "delete",
+        0x5B: "win", 0x5C: "winright", 0x6A: "multiply", 0x6B: "add", 0x6C: "separator",
+        0x6D: "subtract", 0x6E: "decimal", 0x6F: "divide",
+        0x10: "shift", 0xA0: "shiftleft", 0xA1: "shiftright",
+        0x11: "ctrl", 0xA2: "ctrlleft", 0xA3: "ctrlright",
+        0x12: "alt", 0xA4: "altleft", 0xA5: "altright",
+    }
+    if vk in special:
+        return special[vk]
+    if 0x30 <= vk <= 0x39:  # '0'..'9'
+        return chr(vk)
+    if 0x41 <= vk <= 0x5A:  # 'A'..'Z'
+        return chr(vk).lower()
+    if 0x70 <= vk <= 0x87:  # F1..F24
+        return f"f{vk - 0x70 + 1}"
+    if 0x60 <= vk <= 0x69:  # numpad0..9 (pyautogui may not name these -> use digits as fallback? skip)
+        return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -612,10 +756,12 @@ class BackgroundDesktop:
             chwnd = el.element_info.handle
             if not chwnd or chwnd == hwnd:
                 raise RuntimeError("UIA element has no child HWND")
+            # Send to DIRECT parent window (handles buttons nested inside GroupBox / TabControl / sub-dialogs)
+            parent = win32gui.GetParent(chwnd) or hwnd
             cid = win32gui.GetDlgCtrlID(chwnd)
             # BN_CLICKED (0) in HIWORD, control ID in LOWORD, lParam = child hwnd -> no SetFocus, no activation!
-            win32gui.PostMessage(hwnd, win32con.WM_COMMAND, cid & 0xFFFF, chwnd)
-            return f"WM_COMMAND(BN_CLICKED) to parent from child({chwnd})"
+            win32gui.PostMessage(parent, win32con.WM_COMMAND, cid & 0xFFFF, chwnd)
+            return f"WM_COMMAND(BN_CLICKED) to direct parent {parent} from child({chwnd})"
 
         # 1. WM_COMMAND(BN_CLICKED) to parent: never focuses/activates standard Win32 dialog buttons.
         # 2. UIA Invoke: works for WPF/Qt/UWP custom controls (WeChat, Notepad WinUI, etc.).
@@ -702,9 +848,11 @@ class BackgroundDesktop:
             time.sleep(0.15)
             import pyautogui
             pyautogui.FAILSAFE = False
-            names = {0x0D: "enter", 0x1B: "esc", 0x09: "tab", 0x20: "space", 0x28: "down", 0x26: "up", 0x25: "left", 0x27: "right"}
+            key_name = vk_to_pyautogui_name(vk)
+            if key_name is None:
+                raise RuntimeError(f"No pyautogui key mapping for virtual key code {hex(vk)}")
             for _ in range(cnt):
-                pyautogui.press(names.get(vk, vk))
+                pyautogui.press(key_name)
             return "physical_key"
 
         return [("post_key_target", via_post_target), ("post_key_both", via_post_all), ("physical_key", via_physical)]
@@ -720,8 +868,8 @@ class BackgroundDesktop:
             win32gui.PostMessage(t, win32con.WM_KEYUP, m, (sc(m) << 16) | 0xC0000001)
 
     def _assert_physical_allowed(self, p: dict) -> None:
-        # Tri-state: per-call allow_foreground=False explicitly forbids physical input even if instance default is True;
-        # allow_foreground=None falls back to instance default; allow_foreground=True opts in for this call.
+        # Pure per-call decision (thread-safe, never mutates instance state):
+        # None -> instance default; True -> allow; False -> explicitly forbid for this call.
         flag = p.get("allow_foreground")
         allowed = self.allow_foreground if flag is None else bool(flag)
         if not allowed:
@@ -761,6 +909,14 @@ class BackgroundDesktop:
           - Strategies that raise an exception BEFORE executing are always skipped to the next strategy.
         """
         ensure_valid_window(hwnd)
+        # Refuse actions on sensitive windows (password/banking titles) unless BGWIN_ALLOW_SENSITIVE_CAPTURE=1
+        if is_sensitive_window(hwnd):
+            return {
+                "ok": False, "verified": False, "action": action, "strategy_used": None, "attempts": [],
+                "blocked": True,
+                "error": f"Target window {hwnd} title matches sensitive filter (password/credential/banking). Action refused.",
+                "fg_changed": False,
+            }
         t0 = time.time()
         fg0 = win32gui.GetForegroundWindow()
         has_expect = bool(expect and expect.get("kind") not in (None, "none"))
@@ -790,6 +946,24 @@ class BackgroundDesktop:
         }
         if action not in builders:
             raise ValueError(f"Unsupported action {action!r}; choose from {list(builders)}")
+        import threading
+        fg_seen = {int(fg0): time.time() - t0}  # hwnd -> first seen offset (s)
+
+        def _sample_loop():
+            end = t0 + 120
+            while not stop_event.is_set() and time.time() < end:
+                try:
+                    cur = int(win32gui.GetForegroundWindow() or 0)
+                    if cur and cur not in fg_seen:
+                        fg_seen[cur] = round(time.time() - t0, 3)
+                except Exception:
+                    pass
+                time.sleep(0.04)
+
+        stop_event = threading.Event()
+        sampler = threading.Thread(target=_sample_loop, daemon=True)
+        sampler.start()
+
         all_strats = builders[action](hwnd, p)
         if strategies:
             byname = {k: v for k, v in all_strats}
@@ -799,18 +973,34 @@ class BackgroundDesktop:
             return win32gui.GetForegroundWindow()
 
         def _result(ok, verified, strategy_used, attempts):
+            try:
+                stop_event.set()
+                sampler.join(timeout=0.2)
+            except Exception:
+                pass
             fg1 = _fg_now()
+            try:
+                fg1_int = int(fg1 or 0)
+                if fg1_int and fg1_int not in fg_seen:
+                    fg_seen[fg1_int] = round(time.time() - t0, 3)
+            except Exception:
+                pass
             if self.evidence_dir == DEFAULT_EVIDENCE_DIR:
                 prune_evidence_dir()
+            transient = [h for h in fg_seen if h != int(fg0 or 0)]
             return {
                 "ok": bool(ok),
                 "verified": bool(verified),
                 "action": action,
                 "strategy_used": strategy_used,
                 "attempts": attempts,
-                "fg_changed": bool(fg1 != fg0),
+                "fg_changed": bool(fg1 != fg0 or transient),
                 "fg_after": win32gui.GetWindowText(fg1),
                 "fg_after_hwnd": int(fg1),
+                "fg_windows_seen": [
+                    {"hwnd": h, "title": win32gui.GetWindowText(h) if win32gui.IsWindow(h) else "<closed>", "offset_s": fg_seen[h]}
+                    for h in sorted(fg_seen, key=lambda k: fg_seen[k]) if h != int(fg0 or 0)
+                ],
                 "elapsed_s": round(time.time() - t0, 2),
                 "note": None if has_expect else "NOT VERIFIED — no 'expect' condition was provided: 'ok' only means the message was sent without error, NOT that it took effect.",
             }
@@ -853,9 +1043,7 @@ class BackgroundDesktop:
             ok, exp_detail = evaluate_expect(hwnd, expect)
             poll_deadline = time.time() + max(0.0, verify_timeout - settle)
             while not ok and on_expect_failure == "poll" and time.time() < poll_deadline:
-                time.sleep(0.3)
-                if _fg_now() not in (fg0, hwnd):
-                    pass  # track any focus change in final fg_changed
+                time.sleep(0.2)
                 ok, exp_detail = evaluate_expect(hwnd, expect)
 
             att["expect_ok"] = ok

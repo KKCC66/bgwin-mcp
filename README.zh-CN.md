@@ -69,11 +69,16 @@ pip install -e .
   - `notepad_save_to`：后台另存为记事本文件。
 - **默认硬锁物理鼠标**：`BGWIN_ALLOW_FOREGROUND` 保持 `0` 时，AI 即使在参数里传 `allow_foreground=True` 也无法启用真实鼠标。
 
-## 局限性（如实说明）
+## 客观局限（选型前请看清适用边界）
 
-- 仅支持 **Windows 10 / 11**。
-- 纯自绘 DirectX 游戏或屏蔽合成消息的程序可能不响应后台点击，可以试 `act(action="click", target_window="child")`（发给子窗口）。
-- 以**管理员身份运行**的软件（如部分系统工具），你的 AI 客户端也得以管理员身份启动才能操作（Windows UIPI 权限隔离）。
+- **表现很好的场景**：经典 Win32 程序、Windows 系统/文件对话框、传统 ERP/财务/办公软件、暴露完整 UIA 的 Qt 应用（如微信 4.x）。这类场景体验最好、能真正后台运行。
+- **不太适合的场景**：
+  - **自动化网页 / Electron / WebView2 界面**（Chrome、Edge、VS Code 等）：`PrintWindow` 对 GPU 渲染经常截出纯黑图（代码会检测并提醒，绝不会悄悄改抓屏幕别的窗口）。网页自动化请直接用 Playwright。
+  - **部分 UWP / WinUI3 应用**（如新版商店版记事本）：后台发组合键（如 `Ctrl+Shift+S`）可能被忽略，代码会如实报错。
+  - **DirectX/游戏、全自绘界面、反自动化软件**：合成消息常被忽略或过滤。
+  - **高危无人值守流程**：密码框、网银、批量不可逆删除等场景不建议无人看管运行。
+- **配方覆盖与维护成本**：目前内置配方 3 个（`wechat_send_current`、`notepad_set_content`、`notepad_save_to`）。微信配方依赖微信 4.x（Qt5）的 `automation_id`（`chat_input_field` 等），微信后续大版本若改名需要跟着更新。
+- **大控件树性能**：查找控件（`uia_find`）和控件列表（`inspect_controls`）已改用 Windows 原生 UIA `FindAll` 条件查询（不再为整棵树的每个节点创建 Python 包装对象，大型 Chromium 树上实测查询快约 8 倍（约 58ms vs 480ms））；`inspect_controls` 超出 `max_items` 时返回 `truncated: true`。
 
 ## 隐私与安全说明（务必阅读）
 
