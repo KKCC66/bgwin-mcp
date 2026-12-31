@@ -166,6 +166,16 @@ def process_name(pid: int) -> str:
     return "?"
 
 
+def _top_root(hwnd):
+    if not hwnd:
+        return 0
+    try:
+        r = user32.GetAncestor(ctypes.c_void_p(int(hwnd)), 2)  # GA_ROOT = 2
+        return int(r) if r else int(hwnd)
+    except Exception:
+        return int(hwnd)
+
+
 def list_windows(pid: Optional[int] = None, include_hidden: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
     ensure_platform()
     if limit <= 0:
@@ -899,9 +909,10 @@ class BackgroundDesktop:
             post_text(hwnd, text, target=t)
             return f"postmessage_WM_CHAR_to({t})"
 
-        items = [("uia_valuepattern", via_value_pattern), ("WM_SETTEXT", via_wm_settext), ("WM_CHAR", via_wm_char)]
-        if spec.get("hwnd"):
-            items = [items[1], items[0], items[2]]
+        # Prefer WM_SETTEXT first for native-HWND controls (zero focus transfer even on WinUI Document/RichEdit
+        # where ValuePattern moves keyboard focus to the internal RichEditD2DPT child handle!). Qt custom controls
+        # (WeChat chat_input_field has hwnd=None) automatically use uia_valuepattern.
+        items = [("WM_SETTEXT", via_wm_settext), ("uia_valuepattern", via_value_pattern), ("WM_CHAR", via_wm_char)]
         return items
 
     def _strategies_key(self, hwnd: int, p: dict):
@@ -1039,7 +1050,8 @@ class BackgroundDesktop:
         if action not in builders:
             raise ValueError(f"Unsupported action {action!r}; choose from {list(builders)}")
         import threading
-        fg_seen = {int(fg0): time.time() - t0}  # hwnd -> first seen offset (s)
+        fg_seen = {int(fg0): time.time() - t0}
+        fg_roots_seen = {_top_root(fg0): time.time() - t0}
         stop_event = threading.Event()
 
         # Build strategy list BEFORE starting the sampler thread (so parameter errors like click without x/y
@@ -1057,6 +1069,9 @@ class BackgroundDesktop:
                     cur = int(win32gui.GetForegroundWindow() or 0)
                     if cur and cur not in fg_seen:
                         fg_seen[cur] = round(time.time() - t0, 3)
+                    root = _top_root(cur)
+                    if root and root not in fg_roots_seen:
+                        fg_roots_seen[root] = round(time.time() - t0, 3)
                 except Exception:
                     pass
                 stop_event.wait(0.04)
@@ -1068,31 +1083,47 @@ class BackgroundDesktop:
             return win32gui.GetForegroundWindow()
 
         def _result(ok, verified, strategy_used, attempts):
+            # Wait briefly (up to 0.6s) for transient child/helper HWNDs (which self-close and restore focus) to settle.
+            # fg_changed must reflect the FINAL steady foreground state, not a 100ms internal WinUI child HWND.
             fg1 = _fg_now()
+            settle_start = time.time()
+            while fg1 != fg0 and time.time() - settle_start < 0.6:
+                time.sleep(0.08)
+                fg1 = _fg_now()
             try:
                 fg1_int = int(fg1 or 0)
                 if fg1_int and fg1_int not in fg_seen:
                     fg_seen[fg1_int] = round(time.time() - t0, 3)
+                r1 = _top_root(fg1)
+                if r1 and r1 not in fg_roots_seen:
+                    fg_roots_seen[r1] = round(time.time() - t0, 3)
             except Exception:
                 pass
             if self.evidence_dir == DEFAULT_EVIDENCE_DIR:
                 prune_evidence_dir()
-            transient = [h for h in fg_seen if h != int(fg0 or 0)]
+            root0 = _top_root(fg0)
+            # Compare on TOP-LEVEL root windows (GA_ROOT): focus switching to a child HWND inside a minimized target
+            # window (e.g. Win11 Notepad's internal RichEditD2DPT) does NOT pop the window to front.
+            transient_roots = [h for h in fg_roots_seen if h != root0]
+            raw_children_only = [h for h in fg_seen if h != int(fg0 or 0) and _top_root(h) == root0]
             return {
                 "ok": bool(ok),
                 "verified": bool(verified),
                 "action": action,
                 "strategy_used": strategy_used,
                 "attempts": attempts,
-                "fg_changed": bool(fg1 != fg0 or transient),
+                "fg_changed": bool(_top_root(fg1) != root0 or transient_roots),
+                "fg_raw_handle_changed": bool(fg1 != fg0),
                 "fg_after": _redact_fg_title(fg1),
                 "fg_after_hwnd": int(fg1) if fg1 is not None else 0,
+                "fg_after_top_root": _top_root(fg1),
                 "strict_background": bool(strict_background),
-                "strict_background_violation": bool(strict_background and (fg1 != fg0 or transient)),
+                "strict_background_violation": bool(strict_background and (_top_root(fg1) != root0 or transient_roots)),
                 "fg_windows_seen": [
-                    {"hwnd": h, "title": _redact_fg_title(h), "offset_s": fg_seen[h]}
-                    for h in sorted(fg_seen, key=lambda k: fg_seen[k]) if h != int(fg0 or 0)
+                    {"hwnd": h, "top_root": _top_root(h), "title": _redact_fg_title(h), "offset_s": fg_seen[h]}
+                    for h in sorted(fg_seen, key=lambda k: fg_seen[k])
                 ],
+                "note_fg": ("Only child-control handle of the same top-level window changed focus; top-level window stayed minimized/unraised." if (not transient_roots and raw_children_only) else None),
                 "elapsed_s": round(time.time() - t0, 2),
                 "note": None if has_expect else "NOT VERIFIED — no 'expect' condition was provided: 'ok' only means the message was sent without error, NOT that it took effect.",
             }

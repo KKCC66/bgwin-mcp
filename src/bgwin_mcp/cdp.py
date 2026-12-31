@@ -15,6 +15,7 @@ Replaces Playwright-style extension bridges for browsers reachable via a CDP deb
 """
 from __future__ import annotations
 
+import ctypes
 import itertools
 import json
 import os
@@ -694,6 +695,18 @@ def _get_descendant_pids_fast(root_pid: int) -> set:
     return pids
 
 
+def _kill_proc_tree(proc) -> None:
+    """Kill a browser process and all its child processes (used on launch failure to prevent orphan Edge/Chrome)."""
+    try:
+        import subprocess as _sp
+        _sp.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=10, creationflags=0x08000000)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blank", headless: bool = True, user_data_dir: Optional[str] = None, minimized: bool = True) -> Dict[str, Any]:
     """Start an Edge/Chrome instance with a CDP debugging port.
 
@@ -748,67 +761,71 @@ def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blan
     proc = subprocess.Popen(args, startupinfo=si, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
     cdp_url = f"http://127.0.0.1:{port}"
 
-    deadline = time.time() + 10
-    ready_at = None
-    while time.time() < deadline:
-        fg = win32gui.GetForegroundWindow()
-        if fg:
-            fg_during.add(fg)
-        if not headless and minimized:
-            # Suppress any window belonging to root process or its descendants (even empty-title first-frame windows)
-            pids = _get_descendant_pids_fast(proc.pid)
-            def cb(h, _):
-                _, p = __import__("win32process").GetWindowThreadProcessId(h)
-                if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
+    try:
+        deadline = time.time() + 10
+        ready_at = None
+        while time.time() < deadline:
+            fg = win32gui.GetForegroundWindow()
+            if fg:
+                fg_during.add(fg)
+            if not headless and minimized:
+                # Suppress any window belonging to root process or its descendants (even empty-title first-frame windows)
+                pids = _get_descendant_pids_fast(proc.pid)
+                def cb(h, _):
+                    _, p = __import__("win32process").GetWindowThreadProcessId(h)
+                    if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
+                        if not win32gui.IsIconic(h):
+                            win32gui.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE (never activates)
+                    return True
+                win32gui.EnumWindows(cb, None)
+            try:
+                if requests.get(cdp_url + "/json/version", timeout=1).status_code == 200:
+                    ready_at = time.time()
+                    break
+            except Exception:
+                pass
+            time.sleep(0.03)
+
+        if ready_at is None:
+            return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}
+
+        minimized_hwnds = set()
+        # Continue watching for 3s after ready to catch delayed first-run/profile windows
+        while time.time() - ready_at < 3.0:
+            fg = win32gui.GetForegroundWindow()
+            if fg:
+                fg_during.add(fg)
+            if not headless and minimized:
+                pids = _get_descendant_pids_fast(proc.pid)
+                import win32process as _wp
+                hwnds = []
+                def cb(h, _):
+                    _, p = _wp.GetWindowThreadProcessId(h)
+                    if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
+                        hwnds.append(h)
+                    return True
+                win32gui.EnumWindows(cb, None)
+                for h in hwnds:
                     if not win32gui.IsIconic(h):
-                        win32gui.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE (never activates)
-                return True
-            win32gui.EnumWindows(cb, None)
-        try:
-            if requests.get(cdp_url + "/json/version", timeout=1).status_code == 200:
-                ready_at = time.time()
-                break
-        except Exception:
-            pass
-        time.sleep(0.03)
+                        win32gui.ShowWindow(h, 7)
+                    if win32gui.IsIconic(h):
+                        minimized_hwnds.add(h)
+            time.sleep(0.03)
 
-    if ready_at is None:
-        return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}
-
-    minimized_hwnds = set()
-    # Continue watching for 3s after ready to catch delayed first-run/profile windows
-    while time.time() - ready_at < 3.0:
-        fg = win32gui.GetForegroundWindow()
-        if fg:
-            fg_during.add(fg)
-        if not headless and minimized:
-            pids = _get_descendant_pids_fast(proc.pid)
-            import win32process as _wp
-            hwnds = []
-            def cb(h, _):
-                _, p = _wp.GetWindowThreadProcessId(h)
-                if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
-                    hwnds.append(h)
-                return True
-            win32gui.EnumWindows(cb, None)
-            for h in hwnds:
-                if not win32gui.IsIconic(h):
-                    win32gui.ShowWindow(h, 7)
-                if win32gui.IsIconic(h):
-                    minimized_hwnds.add(h)
-        time.sleep(0.03)
-
-    touched = any(h != fg_start for h in fg_during)
-    return {
-        "ok": True, "cdp_url": cdp_url, "port": port, "pid": proc.pid, "user_data_dir": user_data_dir,
-        "headless": headless,
-        "minimized": bool(minimized_hwnds) if (minimized and not headless) else False,
-        "minimized_hwnds": sorted(minimized_hwnds),
-        "startup_foreground_touched": touched,
-        "note": (
-            "Headless mode creates no window — guaranteed zero foreground impact."
-            if headless else
-            ("Visible window suppressed to minimized (SW_SHOWMINNOACTIVE), but Windows briefly assigned it foreground during creation." if touched
-             else "Visible window started minimized without foreground change.")
-        ),
-    }
+        touched = any(h != fg_start for h in fg_during)
+        return {
+            "ok": True, "cdp_url": cdp_url, "port": port, "pid": proc.pid, "user_data_dir": user_data_dir,
+            "headless": headless,
+            "minimized": bool(minimized_hwnds) if (minimized and not headless) else False,
+            "minimized_hwnds": sorted(minimized_hwnds),
+            "startup_foreground_touched": touched,
+            "note": (
+                "Headless mode creates no window — guaranteed zero foreground impact."
+                if headless else
+                ("Visible window suppressed to minimized (SW_SHOWMINNOACTIVE), but Windows briefly assigned it foreground during creation." if touched
+                 else "Visible window started minimized without foreground change.")
+            ),
+        }
+    except Exception:
+        _kill_proc_tree(proc)
+        raise

@@ -36,7 +36,6 @@ def notepad_set_content(d, hwnd: int, text: str, append: bool = False, allow_for
         target={"type": "Edit", "index": 0},
         value=desired,
         expect={"kind": "custom_callable", "fn": _ok},
-        strategies=["uia_valuepattern"],
         settle=0.4,
         allow_foreground=allow_foreground,
         tag="notepad_set",

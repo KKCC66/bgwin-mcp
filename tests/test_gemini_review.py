@@ -137,7 +137,7 @@ def test_fg_changed_captures_transient_switch_and_return(fixture_window):
         for nm, fn in items:
             def run_fn(fn=fn, nm=nm):
                 res = fn()
-                if nm == "uia_valuepattern":
+                if nm == "WM_SETTEXT":
                     fg_state["cur"] = transient_hwnd
                     real_sleep(0.18)  # long enough for 40ms sampler
                     fg_state["cur"] = orig_fg

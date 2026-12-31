@@ -50,6 +50,7 @@ def test_set_text_value_pattern_verified(fixture_window):
             target={"type": "Edit"},
             value="后台填入测试-OK",
             expect={"kind": "value_equals", "target": {"type": "Edit"}, "value": "后台填入测试-OK"},
+            strategies=["uia_valuepattern"],
         )
         assert res["ok"] is True, json.dumps(res, ensure_ascii=False)
         assert res["strategy_used"] == "uia_valuepattern"
