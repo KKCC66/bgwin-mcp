@@ -7,6 +7,7 @@ English | [简体中文](README.zh-CN.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)](#)
 [![Protocol](https://img.shields.io/badge/protocol-MCP%20(stdio)-purple)](#)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![PyPI version](https://img.shields.io/pypi/v/bgwin-mcp.svg)](https://pypi.org/project/bgwin-mcp/)
 [![CI](https://github.com/KKCC66/bgwin-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/KKCC66/bgwin-mcp/actions/workflows/tests.yml)
 
 `bgwin-mcp` is a lightweight [Model Context Protocol](https://modelcontextprotocol.io/) server that exposes **background** Windows desktop control to any MCP-compatible AI agent (Claude Code, Claude Desktop, Codex CLI, Cursor, Cline/Roo Code, Cherry Studio with DeepSeek, and more).
@@ -46,7 +47,7 @@ Unlike screenshot-and-click "computer use" tools that take over your screen:
 
 ### Install
 
-From PyPI (once published):
+From PyPI:
 
 ```bash
 pip install bgwin-mcp
