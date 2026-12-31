@@ -213,6 +213,12 @@ Being explicit so you pick the right tool for your job:
 
 ## Changelog
 
+### 0.2.3
+- First release published to PyPI (`pip install bgwin-mcp`), via GitHub Actions OIDC Trusted Publishing.
+- Includes all fixes from 0.2.2.
+
+### 0.2.2
+
 ### 0.2.2
 - Fix `NameError` when `BackgroundDesktop(verbose=True)` is used (`action`/`label` now passed into `_run_loop`).
 - Fix `run_recipe(allow_foreground=False)` not explicitly forbidding physical input when `BGWIN_ALLOW_FOREGROUND=1` (outer parameter is tri-state, default `None`).
