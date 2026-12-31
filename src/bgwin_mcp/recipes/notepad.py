@@ -65,6 +65,14 @@ def notepad_save_to(d, hwnd: int, path: str, overwrite: bool = True) -> Dict[str
     from ..core import list_windows
 
     path = os.path.abspath(path)
+    if not overwrite and os.path.exists(path):
+        # Refuse BEFORE touching UI so an existing file can never be overwritten or opened for Save As.
+        return {
+            "ok": False,
+            "error": f"Target file already exists and overwrite=False: {path}. Nothing was saved or modified.",
+            "path": path,
+            "file_exists": True,
+        }
     _send_chord(hwnd, [0x11, 0x10], ord("S"))  # Ctrl+Shift+S
     time.sleep(1.8)
 
@@ -104,6 +112,15 @@ def notepad_save_to(d, hwnd: int, path: str, overwrite: bool = True) -> Dict[str
         # Overwrite confirmation if present
         for w in list_windows():
             if w["class"] == "#32770" and any(k in w["title"] for k in ("确认另存为", "Confirm Save As")):
+                if not overwrite:
+                    # Cancel instead of overwriting
+                    try:
+                        b = uia_find(w["hwnd"], {"name": "否", "type": "Button"})
+                        b.iface_invoke.Invoke()
+                    except Exception:
+                        post_key(w["hwnd"], 0x1B, target="main_and_children")  # Esc
+                    time.sleep(0.6)
+                    return {"ok": False, "error": f"Overwrite confirmation cancelled (overwrite=False): {path}", "path": path}
                 try:
                     b = uia_find(w["hwnd"], {"name": "是", "type": "Button"})
                     b.iface_invoke.Invoke()

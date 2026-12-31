@@ -13,9 +13,9 @@ English | [简体中文](README.zh-CN.md)
 
 Unlike screenshot-and-click "computer use" tools that take over your screen:
 
-- **🖱️ Never hijacks your mouse or cursor.** All default actions run via Windows UI Automation (UIA) patterns and window messages (`PostMessage` / `SendMessage`).
-- **🪟 Works on covered, unfocused, and minimized windows.** Screenshots use `PrintWindow`, which captures a target window cleanly even while you're working on top of it.
-- **🔁 Self-verifying action loop.** Every action tries multiple strategies in order (UIA Invoke / ValuePattern → Win32 messages → child windows) and verifies the outcome with an `expect` condition before reporting success.
+- **🖱️ Never moves your physical mouse by default.** Actions run via UI Automation (UIA) patterns and Win32 window messages (`PostMessage` / `SendMessage`). Physical mouse clicks and `SetForegroundWindow` are hard-locked off unless `BGWIN_ALLOW_FOREGROUND=1` and `allow_foreground=True`.
+- **🪟 Background capture & focus tracking.** Window messages never need foreground focus, and screenshots use `PrintWindow` so covered windows can be captured. *Honesty note:* "no physical mouse" is distinct from "guaranteed zero focus changes" — some apps' UIA Invoke handlers activate their own window when invoked. Every result reports `fg_changed` across the entire action, and built-in recipes avoid UIA `set_focus()`.
+- **🔁 Optional self-verifying action loop (`expect`).** Pass an `expect` condition to actions to get real verification (`verified: true` only when the condition passes). Without `expect`, `ok: true` only means the message was dispatched without error (`verified: false`). To avoid duplicate side effects (double-sends, repeated deletes), once a strategy executes without raising an error, expect failure triggers read-only polling rather than re-firing clicks/keys (`on_expect_failure='poll'`).
 - **🧠 Works with text-only AND vision models.**
   - Text-only models (e.g. DeepSeek-V3 / R1) inspect a compact numbered UIA control tree (`inspect_controls`) and act by control name / `automation_id`.
   - Vision models (Claude, GPT/Codex, Gemini) can also call `get_annotated_screenshot` to receive a **Set-of-Marks** image with numbered colored boxes over interactive controls.
@@ -28,7 +28,7 @@ Unlike screenshot-and-click "computer use" tools that take over your screen:
 | | `bgwin-mcp` | Screenshot + mouse "Computer Use" | Microsoft UFO |
 |---|---|---|---|
 | Uses your physical mouse / foreground focus | **No** (opt-in only) | Yes (requires exclusive screen control) | Often (focuses app window to act) |
-| Screenshot of an occluded / background window | **Yes** (`PrintWindow`) | No (sees whatever is on top) | Partially |
+| Screenshot of an occluded / background window | **Yes** via `PrintWindow` (refuses silent screen-grab fallback; GPU-rendered Chromium may return blank, reported honestly) | No (sees whatever is on top) | Partially |
 | Works with text-only models (DeepSeek-V3, etc.) | **Yes** (UIA control tree) | Requires vision model | Mostly vision-enhanced |
 | Standard MCP interface (drop into Codex / Cursor / Claude) | **Yes** | Via custom wrappers | Separate framework |
 | Handles arbitrary unknown game canvases | Limited (coordinate PostMessage; vision fallback) | Yes | Limited |
@@ -142,7 +142,7 @@ Yes. By default tools return JSON text. Calling `get_agent_guide()` teaches mode
 
 | Recipe | Args | Notes |
 |---|---|---|
-| `wechat_send_current` | `text`, optional `expected_chat` | For WeChat (Weixin) 4.x. Refuses to type if the currently open chat title does not match `expected_chat`. Sends via UIA ValuePattern + background `WM_KEYDOWN(VK_RETURN)`. |
+| `wechat_send_current` | `text`, optional `expected_chat` | For WeChat (Weixin) 4.x. **Exact-match** check on `expected_chat` (ignores trailing group member count like `(8)`; `'张三'` will NOT match `'张三丰'`). Never calls `set_focus()`; sends via UIA ValuePattern + background `WM_KEYDOWN(VK_RETURN)` and never retries Enter on timeout. |
 | `notepad_set_content` | `text`, optional `append` | Sets text of an open Notepad window via UIA ValuePattern. |
 | `notepad_save_to` | `path`, optional `overwrite` | Attempts Save As via background chord; reports a clear error if a Notepad build ignores unfocused chords. |
 
@@ -170,7 +170,7 @@ d.register_recipe("my_erp_export", my_erp_export)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BGWIN_ALLOW_FOREGROUND` | `0` (hard-locked off) | Hard switch for physical mouse / foreground-window control. When `0`, even `allow_foreground=True` inside a tool call is rejected. Only set `BGWIN_ALLOW_FOREGROUND=1` if you explicitly want the agent to be able to take over your physical mouse and focus. |
+| `BGWIN_ALLOW_FOREGROUND` | `0` (hard-locked off) | Master switch for physical mouse / SetForegroundWindow. When `0`, even `allow_foreground=True` in tool args is refused. When `1`, a per-call `allow_foreground=False` still forbids physical input for that specific call. |
 | `BGWIN_EVIDENCE_DIR` | `%TEMP%\bgwin-mcp\evidence` | Directory where before/after screenshots of actions are stored for debugging. |
 
 - **UIPI boundary:** Non-elevated `bgwin-mcp` cannot send input to elevated (Administrator) apps. This is a Windows security feature, not a bug.
@@ -188,6 +188,20 @@ Recipes, compatibility reports (which apps work/ignore PostMessage), and UIA sel
 pip install -e .[dev]
 pytest -q
 ```
+
+## Changelog
+
+### 0.1.1
+- Fix `process_name` using non-existent `win32api.GetModuleFileNameEx` (now uses `QueryFullProcessImageNameW` + `win32process.GetModuleFileNameEx`, closes handles properly) — `exe` and `exe_contains` now work.
+- Fix critical `run()` bug where failed `expect` could still return `ok: true`.
+- Add `verified` field: without `expect`, `ok` only means dispatched.
+- Non-idempotent safety: `on_expect_failure='poll'` (default) never re-fires side-effect messages on expect failure.
+- `allow_foreground` is now tri-state (`False` explicitly overrides instance True).
+- `notepad_save_to(overwrite=False)` refuses upfront if file exists.
+- `capture_window` never silently grabs screen pixels (and detects/flags blank GPU captures).
+- Password check fails closed (`CurrentIsPassword` error → redact value).
+- WeChat `expected_chat` is exact match (member count suffix tolerated); removed `set_focus()`.
+- Added 13 regression tests (26 total).
 
 ## License
 

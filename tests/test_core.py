@@ -57,18 +57,23 @@ def test_set_text_value_pattern_verified(fixture_window):
         _cleanup_ev(d)
 
 
-def test_failed_expect_falls_back_and_denies_physical_when_disabled(fixture_window):
+def test_failed_expect_stops_without_refiring_and_denies_physical(fixture_window):
     d = BackgroundDesktop(allow_foreground=False, evidence_dir=os.path.join(tempfile.gettempdir(), "bgwin_test_ev"))
     try:
+        # 1) Default poll mode stops after first side-effecting strategy; physical_key is never even attempted
         res = d.run(
             fixture_window, "key", vk=0x0D,
             expect={"kind": "title_contains", "value": "__NEVER_MATCH__"},
-            settle=0.05,
+            settle=0.05, verify_timeout=0.2,
         )
         assert res["ok"] is False
-        # physical_key strategy must have been refused, not executed
-        phys = [a for a in res["attempts"] if a["strategy"] == "physical_key"]
-        assert len(phys) == 1 and "error" in phys[0]
+        assert all(a["strategy"] != "physical_key" for a in res["attempts"])
+
+        # 2) Explicit physical strategy is still refused by foreground lock
+        res2 = d.run(fixture_window, "key", vk=0x0D, strategies=["physical_key"],
+                     expect={"kind": "title_contains", "value": "__NEVER_MATCH__"}, settle=0.05)
+        phys = [a for a in res2["attempts"] if a["strategy"] == "physical_key"]
+        assert res2["ok"] is False and len(phys) == 1 and "disabled" in phys[0]["error"].lower()
     finally:
         _cleanup_ev(d)
 

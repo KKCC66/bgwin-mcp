@@ -43,11 +43,12 @@ async def test_mcp_stdio_tools_and_wechat_safety(fixture_window, monkeypatch):
             data = json.loads(txt)
             assert data["ok"] is True, txt
 
-            # Test MCP boundary hard-lock: allow_foreground=True in tool args must still be denied when env is 0
+            # Test MCP boundary hard-lock: even with allow_foreground=True, explicit physical strategy is refused
             r = await session.call_tool("act", {
                 "hwnd": fixture_window,
                 "action": "key",
                 "vk": 13,
+                "strategies": ["physical_key"],
                 "allow_foreground": True,
                 "expect": {"kind": "title_contains", "value": "__IMPOSSIBLE__"},
             })

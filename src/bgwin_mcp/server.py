@@ -105,8 +105,12 @@ def get_screenshot(hwnd: int, save_path: Optional[str] = None) -> List[Any]:
     """Capture a screenshot of a window even if it is covered/occluded by other windows (via PrintWindow, does not bring it to front). Returns the image."""
     ensure_platform()
     path = safe_evidence_path(save_path, "shot")
-    capture_window(hwnd, path)
-    return [Image(path=path), f"Saved screenshot to {path} (auto-pruned within 1 hour by default)"]
+    try:
+        img = capture_window(hwnd, path)
+    except Exception as e:
+        return f"Screenshot unavailable via PrintWindow: {type(e).__name__}: {e}. Recommend using inspect_controls (UIA) for background state."
+    warning = img.info.get("warning") or "Captured cleanly via PrintWindow (background capture, does not grab other windows on screen)."
+    return [Image(path=path), f"{warning} Saved to {path} (auto-pruned within 1 hour by default)"]
 
 
 @mcp.tool()
@@ -114,8 +118,11 @@ def get_annotated_screenshot(hwnd: int, save_path: Optional[str] = None, max_mar
     """Capture a Set-of-Marks screenshot of a window: interactive controls (buttons, edits, lists) are drawn with numbered colored boxes. Returns the image plus a legend mapping each mark number to its control info — ideal for vision-capable models."""
     ensure_platform()
     path = safe_evidence_path(save_path, "som")
-    img_path, marks = som_screenshot(hwnd, path, max_marks=max_marks)
-    return [Image(path=img_path), _j({"image_path": img_path, "marks": marks, "note": "mark img_rect is in screenshot pixel coordinates; pass center of img_rect to act(action='click', img=True)"})]
+    try:
+        img_path, marks = som_screenshot(hwnd, path, max_marks=max_marks)
+    except Exception as e:
+        return f"Annotated screenshot unavailable via PrintWindow: {type(e).__name__}: {e}. Use inspect_controls instead."
+    return [Image(path=img_path), _j({"image_path": img_path, "marks": marks, "note": "mark img_rect is in screenshot pixel coordinates; if image looks black (GPU app), rely on UIA names/aids or control centers mapped via rect."})]
 
 
 @mcp.tool()
@@ -139,7 +146,11 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
       - {'kind': 'window_gone'}
       - {'kind': 'text_in_window', 'value': 'text expected to appear on screen'}
 
-    Physical mouse / SetForegroundWindow is NEVER used unless allow_foreground=True (and BGWIN_ALLOW_FOREGROUND is enabled).
+    Safety & verification semantics:
+      - Physical mouse is NEVER used unless allow_foreground=True AND BGWIN_ALLOW_FOREGROUND=1 in server env (passing allow_foreground=False explicitly forbids physical input for that call).
+      - 'Background' means no physical mouse movement and no SetForegroundWindow calls from bgwin-mcp. Note that Windows itself or target apps' UIA Invoke handlers may still bring a window to the foreground; every result reports `fg_changed` (measured across the whole action).
+      - `expect` is optional, and `ok` WITHOUT `expect` only means a message was dispatched without throwing (`verified` will be False). Supply `expect` to get real verification (`verified=True` only when expect passes).
+      - Non-idempotent safety: once a strategy runs without throwing, expect failure defaults to read-only polling (`on_expect_failure='poll'`) and will NOT fire the click/key again, preventing duplicate messages.
     """
     ensure_platform()
     if action not in ("invoke", "set_text", "type_text", "click", "key"):
@@ -154,7 +165,7 @@ def act(hwnd: int, action: str, target: Optional[Dict[str, Any]] = None, value: 
     res = _desktop.run(
         hwnd, action, target=target, value=value, x=x, y=y, vk=vk, count=count,
         target_window=target_window, img=img, right=right, expect=expect,
-        strategies=strategies, allow_foreground=(allow_foreground if _allow_fg_default else False),
+        strategies=strategies, allow_foreground=(allow_foreground if (_allow_fg_default and allow_foreground is True) else (None if _allow_fg_default else False)),
     )
     _desktop.allow_foreground = prev_allow
     # Keep attempts compact for LLM context and never leak local temp paths to external chat logs

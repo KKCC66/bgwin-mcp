@@ -13,6 +13,11 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
+import win32con
+import win32gui
+
+from ..core import post_key
+
 
 def _find_chat_input(hwnd: int):
     from ..core import uia_window
@@ -53,20 +58,46 @@ def wechat_find_window() -> List[Dict[str, Any]]:
     return out
 
 
-def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = None) -> Dict[str, Any]:
-    """Send text to the chat currently open in WeChat, verifying chat name first (prevents sending to wrong chat).
+def _strip_group_count(title: str) -> str:
+    """Strip trailing WeChat group member count like '(8)' or '（8）' while keeping the exact chat name."""
+    import re
+    t = (title or "").strip()
+    t = re.sub(r"\s*[\(（]\d+[\)）]\s*$", "", t)
+    return t.strip()
 
-    Requires the target chat to already be open in WeChat. Pass expected_chat to enforce a safety check:
-    if the open chat title does not match expected_chat (prefix match allowed), nothing is typed or sent.
+
+def _match_chat_name(actual: str, expected: str, allow_count_suffix: bool = True) -> bool:
+    """Exact match by default; only ignores the trailing '(N)' group member count when allow_count_suffix=True."""
+    a = actual or ""
+    e = expected or ""
+    if a == e:
+        return True
+    if allow_count_suffix and _strip_group_count(a) == e:
+        return True
+    return False
+
+
+def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = None) -> Dict[str, Any]:
+    """Send text to the chat currently open in WeChat (Weixin 4.x), verifying chat name first.
+
+    SAFETY:
+      - `expected_chat` uses EXACT match by default ('张三' will NOT match '张三丰'). The trailing group
+        member count (e.g. '(8)') on the window title is ignored when comparing.
+      - Refuses before touching the input box on mismatch.
+      - Does NOT call UIA set_focus() (which can activate the main window); instead posts VK_RETURN
+        directly to WeChat's main and child hwnds, then verifies input cleared AND message appears in chat list.
+      - Reports `fg_changed` across the ENTIRE recipe (not just individual steps).
     """
+    fg_start = win32gui.GetForegroundWindow()
     ed0 = _find_chat_input(hwnd)
     chat_name = ed0.element_info.name or ""
     if expected_chat:
-        if chat_name != expected_chat and not chat_name.startswith(expected_chat):
+        if not _match_chat_name(chat_name, expected_chat):
             return {
                 "ok": False,
+                "verified": False,
                 "stage": "precheck_chat",
-                "error": f"Open chat is {chat_name!r}, which does not match expected_chat={expected_chat!r}. Nothing was typed or sent.",
+                "error": f"Open chat is {chat_name!r}, which does not exactly match expected_chat={expected_chat!r} (ignoring trailing member count). Nothing was typed or sent.",
                 "current_chat": chat_name,
             }
 
@@ -80,14 +111,10 @@ def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = 
         tag="wechat_fill",
     )
     if not r1["ok"]:
-        return {"ok": False, "stage": "fill", "chat": chat_name, "detail": r1}
+        return {"ok": False, "verified": False, "stage": "fill", "chat": chat_name, "detail": r1,
+                "fg_changed": bool(win32gui.GetForegroundWindow() != fg_start)}
 
-    try:
-        _find_chat_input(hwnd).set_focus()
-    except Exception:
-        pass
-    time.sleep(0.12)
-
+    # No set_focus() here — PostMessage keyboard events go to WeChat's Qt hwnds without activating the window.
     def _sent_ok(ctx):
         val = _read_input(hwnd)
         return (val in ("", None)) and _has_message_in_list(hwnd, text)
@@ -99,13 +126,18 @@ def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = 
         expect={"kind": "custom_callable", "fn": _sent_ok},
         strategies=["post_key_both"],
         settle=1.4,
+        verify_timeout=3.0,
+        on_expect_failure="poll",  # never double-send Enter on timeout!
         tag="wechat_enter",
     )
+    fg_end = win32gui.GetForegroundWindow()
+    fg_any = bool(r1.get("fg_changed") or r2.get("fg_changed") or (fg_end != fg_start))
     return {
         "ok": bool(r2["ok"]),
+        "verified": bool(r2.get("verified", r2["ok"])),
         "stage": "send",
         "chat": chat_name,
         "text": text,
-        "fg_changed": bool(r1.get("fg_changed") or r2.get("fg_changed")),
+        "fg_changed": fg_any,
         "detail": r2,
     }
