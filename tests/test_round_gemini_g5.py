@@ -110,7 +110,7 @@ def test_notepad_uia_set_text_and_expect_on_real_notepad():
             try:
                 from bgwin_mcp.core import uia_list_controls
                 ctrls = uia_list_controls(hwnd, max_items=80)
-                if any(c.get("type") in ("Edit", "Document") for c in ctrls if isinstance(c, dict)):
+                if any(c.get("type") == "Document" for c in ctrls if isinstance(c, dict)):  # strict: target control itself, not toolbar Edit
                     editor_ready = True
                     break
             except Exception:
