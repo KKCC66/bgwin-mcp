@@ -787,7 +787,8 @@ def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blan
             time.sleep(0.03)
 
         if ready_at is None:
-            return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}
+            _kill_proc_tree(proc)
+            return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s (process tree cleaned up)", "pid": proc.pid}
 
         minimized_hwnds = set()
         # Continue watching for 3s after ready to catch delayed first-run/profile windows

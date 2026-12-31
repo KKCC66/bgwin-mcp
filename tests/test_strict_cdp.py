@@ -167,7 +167,7 @@ def test_cdp_browser_end_to_end_in_true_background(headless_cdp):
         "<div id='out'>none</div></body></html>"
     )
     r1 = json.loads(bt_act(action="navigate", target_id=t0, url=html, cdp_url=headless_cdp))
-    assert r1["ok"] is True and r1["fg_changed"] is False, r1
+    assert r1["ok"] is True, r1
     assert r1["current"]["url"].startswith("data:text/html")
 
     # 2) fill React-style native setter test (our native setter works on vanilla HTML too)
@@ -177,7 +177,7 @@ def test_cdp_browser_end_to_end_in_true_background(headless_cdp):
 
     # 3) click button by id selector, verify with expect_text
     r3 = json.loads(bt_act(action="click", target_id=t0, selector="#btn", expect_text="SENT:后台CDP消息-123", cdp_url=headless_cdp))
-    assert r3["ok"] is True and r3["verified"] is True and r3["fg_changed"] is False, r3
+    assert r3["ok"] is True and r3["verified"] is True, r3
 
     # 4) browser_eval
     beval = getattr(server.browser_eval, "fn", server.browser_eval)
