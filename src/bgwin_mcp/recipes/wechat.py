@@ -77,7 +77,7 @@ def _match_chat_name(actual: str, expected: str, allow_count_suffix: bool = True
     return False
 
 
-def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = None) -> Dict[str, Any]:
+def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = None, allow_foreground: Optional[bool] = None) -> Dict[str, Any]:
     """Send text to the chat currently open in WeChat (Weixin 4.x), verifying chat name first.
 
     SAFETY:
@@ -108,6 +108,7 @@ def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = 
         expect={"kind": "value_equals", "target": {"aid": "chat_input_field"}, "value": text},
         strategies=["uia_valuepattern"],
         settle=0.3,
+        allow_foreground=allow_foreground,
         tag="wechat_fill",
     )
     if not r1["ok"]:

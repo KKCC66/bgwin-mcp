@@ -78,7 +78,7 @@ pip install -e .
   - **DirectX/游戏、全自绘界面、反自动化软件**：合成消息常被忽略或过滤。
   - **高危无人值守流程**：密码框、网银、批量不可逆删除等场景不建议无人看管运行。
 - **配方覆盖与维护成本**：目前内置配方 3 个（`wechat_send_current`、`notepad_set_content`、`notepad_save_to`）。微信配方依赖微信 4.x（Qt5）的 `automation_id`（`chat_input_field` 等），微信后续大版本若改名需要跟着更新。
-- **大控件树性能**：查找控件（`uia_find`）和控件列表（`inspect_controls`）已改用 Windows 原生 UIA `FindAll` 条件查询（不再为整棵树的每个节点创建 Python 包装对象，大型 Chromium 树上实测查询快约 8 倍（约 58ms vs 480ms））；`inspect_controls` 超出 `max_items` 时返回 `truncated: true`。
+- **大控件树性能**：查找控件（`uia_find`）和控件列表（`inspect_controls`）已改用 Windows 原生 UIA `FindAll` 条件查询（不再为整棵树的每个节点创建 Python 包装对象，大型 Chromium 树上实测按 `aid`（automation_id）查快约 8–13 倍（约 38–58ms vs 480–500ms），按 `control_type` 查两者都在约 38ms（pywinauto 在类型过滤上本身就走底层 COM）。仓库附带可复现脚本 `python benchmarks/bench_uia.py`）；`inspect_controls` 超出 `max_items` 时返回 `truncated: true`。
 
 ## 隐私与安全说明（务必阅读）
 
@@ -91,6 +91,8 @@ pip install -e .
 ## 更新日志（0.1.1）
 
 修复外部代码审查指出的 8 项问题（`exe` 永远为 `?` 的函数名错误、断言失败误报 `ok:true`、expect 失败重复触发不可幂等副作用、前台锁三态语义、`overwrite=False` 被忽略、PrintWindow 失败静默退化为全屏抓取、密码脱敏 fail-open、微信群名前缀误匹配），并将微信群名比较改为精确匹配（忽略括号人数后缀）、去掉 `set_focus()`，新增 13 个回归测试（共 26 个通过）。
+
+- `BGWIN_ALLOW_SCREEN_GRAB` 环境变量默认 `0`（禁止抓屏兜底）：设为 `1` 时 PrintWindow 失败才可能改抓屏幕像素（可能拍到目标窗口上方盖着的其他窗口，工具返回文字会明确警告 `SCREEN GRAB`）。
 
 ## 许可证
 

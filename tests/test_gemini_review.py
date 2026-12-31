@@ -27,7 +27,9 @@ import win32con
 def test_kernel32_query_full_image_name_called_and_handles_closed():
     import win32api
     from bgwin_mcp import core
-    assert not hasattr(core.user32, "QueryFullProcessImageNameW") or True  # user32 never exports it
+    # user32.dll never exports QueryFullProcessImageNameW (it belongs to kernel32.dll)
+    with pytest.raises(AttributeError):
+        getattr(core.user32, "QueryFullProcessImageNameW")
     # Spy on kernel32.QueryFullProcessImageNameW via a real handle using ctypes direct, and mock module wrapper
     fake_buf_val = None
 
@@ -117,43 +119,39 @@ def test_act_and_expect_block_sensitive_windows():
         assert ok is False and "Blocked" in detail
 
 
-# 5a. fg_changed catches transient focus switches that return to original
+# 5a. fg_changed captures transient focus switches that return to original
 def test_fg_changed_captures_transient_switch_and_return(fixture_window):
+    """Simulate a popup briefly taking foreground DURING an action (before returning), and verify fg_changed is True."""
     from bgwin_mcp import BackgroundDesktop
     d = BackgroundDesktop(allow_foreground=False)
-    fg_start = win32gui.GetForegroundWindow()
+    orig_fg = win32gui.GetForegroundWindow() or 777777
+    transient_hwnd = fixture_window
 
-    # Inject a temporary change of foreground to fixture window mid-flight via monkeypatched GetForegroundWindow sequence
-    seq = [1001, 1001, 2002, 1001, 1001, 1001]
-    idx = {"i": 0}
+    fg_state = {"cur": orig_fg}
+    real_sleep = time.sleep
+    orig_strats_fn = d._strategies_set_text
 
-    def fake_fg():
-        v = seq[min(idx["i"], len(seq) - 1)]
-        idx["i"] += 1
-        return v
+    def wrap_strats(hwnd, p):
+        items = orig_strats_fn(hwnd, p)
+        out = []
+        for nm, fn in items:
+            def run_fn(fn=fn, nm=nm):
+                res = fn()
+                if nm == "uia_valuepattern":
+                    fg_state["cur"] = transient_hwnd
+                    real_sleep(0.18)  # long enough for 40ms sampler
+                    fg_state["cur"] = orig_fg
+                return res
+            out.append((nm, run_fn))
+        return out
 
-    with mock.patch("bgwin_mcp.core.win32gui.GetForegroundWindow", side_effect=fake_fg), \
-         mock.patch("bgwin_mcp.core.win32gui.GetWindowText", side_effect=lambda h: {1001: "OrigWin", 2002: "FlashPopup"}.get(h, "")), \
-         mock.patch("bgwin_mcp.core.is_sensitive_window", return_value=True):
-        # blocked early doesn't sample; patch sensitive False and strategies=[] (empty list runs sampler briefly? use invalid strategies)
-        pass
-
-    # Real test: run a real action on fixture window while monkeypatching GetForegroundWindow to transiently return fixture_window
-    orig_fg = win32gui.GetForegroundWindow()
-    seq = [orig_fg, orig_fg, fixture_window, fixture_window, orig_fg, orig_fg, orig_fg, orig_fg, orig_fg]
-    it = {"i": 0}
-
-    def fg_script():
-        v = seq[min(it["i"], len(seq) - 1)]
-        it["i"] += 1
-        return v
-
-    with mock.patch("bgwin_mcp.core.win32gui.GetForegroundWindow", side_effect=fg_script):
-        res = d.run(fixture_window, "set_text", target={"type": "Edit"}, value="fg-test",
-                    expect={"kind": "value_equals", "target": {"type": "Edit"}, "value": "fg-test"}, settle=0.3)
-    assert res["ok"] is True
-    # fg_changed should be True because fixture_window appeared transiently in fg_windows_seen or fg_after
-    assert isinstance(res["fg_changed"], bool) and "fg_windows_seen" in res
+    d._strategies_set_text = wrap_strats
+    with mock.patch("bgwin_mcp.core.win32gui.GetForegroundWindow", side_effect=lambda: fg_state["cur"]):
+        res = d.run(fixture_window, "set_text", target={"type": "Edit"}, value="fg-mid-test",
+                    expect={"kind": "value_equals", "target": {"type": "Edit"}, "value": "fg-mid-test"}, settle=0.05)
+    assert res["ok"] is True and res["verified"] is True
+    assert res["fg_changed"] is True, f"expected fg_changed=True for transient switch, got {res}"
+    assert any(w["hwnd"] == transient_hwnd for w in res["fg_windows_seen"]), f"transient hwnd not in fg_windows_seen: {res['fg_windows_seen']}"
 
 
 # 5b. WM_COMMAND sent to DIRECT parent of nested button inside container

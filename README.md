@@ -46,6 +46,14 @@ Unlike screenshot-and-click "computer use" tools that take over your screen:
 
 ### Install
 
+From PyPI (once published):
+
+```bash
+pip install bgwin-mcp
+```
+
+From GitHub:
+
 ```bash
 pip install git+https://github.com/KKCC66/bgwin-mcp.git
 ```
@@ -172,6 +180,7 @@ d.register_recipe("my_erp_export", my_erp_export)
 |---|---|---|
 | `BGWIN_ALLOW_FOREGROUND` | `0` (hard-locked off) | Master switch for physical mouse / SetForegroundWindow. When `0`, even `allow_foreground=True` in tool args is refused. When `1`, a per-call `allow_foreground=False` still forbids physical input for that specific call. |
 | `BGWIN_EVIDENCE_DIR` | `%TEMP%\bgwin-mcp\evidence` | Directory where before/after screenshots of actions are stored for debugging. |
+| `BGWIN_ALLOW_SCREEN_GRAB` | `0` (disabled) | If `1`, `capture_window` may fall back to grabbing screen pixels when `PrintWindow` fails. **Privacy warning:** the grabbed region may contain other windows covering the target. Even when enabled, screenshot tool output explicitly warns `SCREEN GRAB` instead of claiming `PrintWindow` success. |
 
 - **UIPI boundary:** Non-elevated `bgwin-mcp` cannot send input to elevated (Administrator) apps. This is a Windows security feature, not a bug.
 - **Sensitive window filter:** By default `bgwin-mcp` hides and blocks screenshots/inspection of windows whose titles contain password, credential, or online-banking keywords (and UIA password fields have `IsPassword` redacted). Extend your own blocked keywords via `BGWIN_EXTRA_SENSITIVE_TITLES` (semicolon-separated).
@@ -200,9 +209,19 @@ Being explicit so you pick the right tool for your job:
   - **Admin-elevated apps** when `bgwin-mcp` is running non-elevated (Windows UIPI).
 - **Recipe maintenance & coverage:** Built-in recipes currently cover WeChat 4.x (Qt-based client, relying on `chat_input_field` / `chat_message_list` `automation_id`s) and Windows Notepad. A WeChat client update that renames these IDs would require updating the recipe. We encourage community recipes for other apps.
 - **Non-idempotent actions:** With `expect` omitted, `ok: true` is `verified: false`. Even with `expect`, default `on_expect_failure='poll'` avoids re-firing clicks/keys, but you should always confirm target chats (`expected_chat`) and never automate high-stakes irreversible flows unattended.
-- **Performance:** UIA lookups (`uia_find`) use native UIA `FindAll` property conditions instead of materializing Python wrappers for entire UI trees (measured ~8x faster (~58ms vs ~480ms on a Chromium UIA tree) on large Chromium/IDE trees), and `inspect_controls` returns a `truncated` flag when capped by `max_items`. Very deep custom UIA trees can still take hundreds of milliseconds on first query.
+- **Performance:** UIA lookups (`uia_find`) use native UIA `FindAll` property conditions instead of materializing Python wrappers for entire UI trees (measured ~8–13x faster for lookups by `automation_id` (~38–58ms vs ~480–500ms on a Chromium UIA tree; comparable ~38ms for lookups by `control_type` alone because pywinauto also filters those in COM). Reproduce with `python benchmarks/bench_uia.py` on large Chromium/IDE trees), and `inspect_controls` returns a consistent dict `{controls: [...], count, truncated}`; `truncated` is `true` whenever either `max_items` or the 5000-node scan cap is hit. (Note: in 0.1.0–0.1.2 `inspect_controls` returned a raw list — updated to a stable dict in 0.2.0 for explicit truncation metadata.) Very deep custom UIA trees can still take hundreds of milliseconds on first query.
 
 ## Changelog
+
+### 0.2.0
+- Fix `run_recipe(..., allow_foreground=True)` raising `TypeError` (recipes now accept optional `allow_foreground`; master env lock still caps it).
+- Fix `get_screenshot` success text falsely claiming PrintWindow when a screen-grab fallback ran.
+- Fix `inspect_controls` `truncated` false-negative when UIA tree exceeds 5000 nodes but `out < max_items`.
+- `inspect_controls` now always returns a consistent `{controls, count, truncated}` dict.
+- Replace weak tests (`or True`, presence-only assertions) with strict behavioral tests; add `benchmarks/bench_uia.py` and GitHub Release/PyPI publish workflows.
+- Document `BGWIN_ALLOW_SCREEN_GRAB`.
+
+### 0.1.2
 
 ### 0.1.2
 - Fix `QueryFullProcessImageNameW` DLL: it lives in `kernel32.dll` (was mistakenly on `user32`, silently falling back every time).

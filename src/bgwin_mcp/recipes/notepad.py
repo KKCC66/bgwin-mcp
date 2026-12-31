@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import win32gui
 
@@ -23,7 +23,7 @@ def _find_notepad_edit(hwnd: int):
     raise RuntimeError("Notepad edit control not found (is hwnd a Notepad window?)")
 
 
-def notepad_set_content(d, hwnd: int, text: str, append: bool = False) -> Dict[str, Any]:
+def notepad_set_content(d, hwnd: int, text: str, append: bool = False, allow_foreground: Optional[bool] = None) -> Dict[str, Any]:
     """Replace (or append to) the text of an open Notepad window via UIA ValuePattern, in the background."""
     desired = (lambda: (_find_notepad_edit(hwnd).get_value() or "") + text)() if append else text
 
@@ -40,6 +40,7 @@ def notepad_set_content(d, hwnd: int, text: str, append: bool = False) -> Dict[s
         expect={"kind": "custom_callable", "fn": _ok},
         strategies=["uia_valuepattern"],
         settle=0.4,
+        allow_foreground=allow_foreground,
         tag="notepad_set",
     )
 
@@ -56,7 +57,7 @@ def _send_chord(hwnd: int, mods, vk: int) -> None:
         win32gui.PostMessage(hwnd, 0x0101, m, (sc(m) << 16) | 0xC0000001)
 
 
-def notepad_save_to(d, hwnd: int, path: str, overwrite: bool = True) -> Dict[str, Any]:
+def notepad_save_to(d, hwnd: int, path: str, overwrite: bool = True, allow_foreground: Optional[bool] = None) -> Dict[str, Any]:
     """Save an open Notepad window to an absolute `path` using the Save As dialog via background messages.
 
     Note: Some sandboxed UWP Notepad builds ignore Ctrl+Shift+S posted while unfocused; in that case

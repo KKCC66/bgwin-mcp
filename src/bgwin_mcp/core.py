@@ -501,13 +501,16 @@ def uia_list_controls(hwnd: int, max_items: int = 300, include_truncation_flag: 
                     "value": (val[:80] if isinstance(val, str) else val),
                 })
                 if len(out) >= max_items:
-                    truncated = (processed < len(raw_items)) or (n_total > processed)
+                    truncated = True  # reached max_items, there may be more matching items
                     break
             except Exception:
                 continue
+        # Also truncated if the underlying UIA tree had more descendants than our safety scan cap (5000)
+        if n_total > len(raw_items):
+            truncated = True
     except Exception as e:
         out.append({"error": str(e)})
-    if include_truncation_flag and out and "rect" in out[0]:
+    if include_truncation_flag:
         return out, truncated
     return out
 

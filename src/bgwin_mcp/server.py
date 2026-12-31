@@ -111,8 +111,12 @@ def get_screenshot(hwnd: int, save_path: Optional[str] = None) -> List[Any]:
         img = capture_window(hwnd, path)
     except Exception as e:
         return f"Screenshot unavailable via PrintWindow: {type(e).__name__}: {e}. Recommend using inspect_controls (UIA) for background state."
-    warning = img.info.get("warning") or "Captured cleanly via PrintWindow (background capture, does not grab other windows on screen)."
-    return [Image(path=path), f"{warning} Saved to {path} (auto-pruned within 1 hour by default)"]
+    # Distinguish actual capture source explicitly (never claim PrintWindow success if screen-grab fallback ran)
+    if img.info.get("source"):
+        msg = "WARNING: PrintWindow failed and fell back to SCREEN GRAB (BGWIN_ALLOW_SCREEN_GRAB=1). Image may contain other windows on top of the target window."
+    else:
+        msg = img.info.get("warning") or "Captured cleanly via PrintWindow (background capture, does not grab other windows on screen)."
+    return [Image(path=path), f"{msg} Saved to {path} (auto-pruned within 1 hour by default)"]
 
 
 @mcp.tool()
@@ -193,10 +197,9 @@ def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allo
     """Run a built-in recipe by name on a target window hwnd. Pass recipe arguments in args (e.g. for wechat_send_current: {'text': '你好', 'expected_chat': '某群名称'})."""
     ensure_platform()
     args = dict(args or {})
-    if allow_foreground:
-        args["allow_foreground"] = True
-    if args.get("allow_foreground") and not _allow_fg_default:
-        args["allow_foreground"] = False
+    # Pass allow_foreground through cleanly (recipes accept optional allow_foreground: Optional[bool] = None).
+    # Master env _allow_fg_default caps whether True can be honored.
+    args["allow_foreground"] = bool(allow_foreground) if _allow_fg_default else (False if allow_foreground else None)
     try:
         res = _desktop.recipe(name, hwnd, **args)
         return _j(res)
