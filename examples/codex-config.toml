@@ -1,0 +1,12 @@
+# Codex CLI / Codex IDE extension configuration (~/.codex/config.toml)
+# Append this block to your config.toml and restart Codex.
+
+[mcp_servers.bgwin]
+command = "python"
+args = ["-m", "bgwin_mcp"]
+startup_timeout_sec = 20
+tool_timeout_sec = 60
+enabled = true
+
+[mcp_servers.bgwin.env]
+BGWIN_ALLOW_FOREGROUND = "0"

@@ -1,0 +1,117 @@
+# -*- coding: utf-8 -*-
+"""Notepad recipes (Windows 10 classic Edit and Windows 11 WinUI RichEditD2DPT)."""
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Dict
+
+import win32gui
+
+from ..core import post_key, uia_find, uia_window, user32
+
+
+def _find_notepad_edit(hwnd: int):
+    win = uia_window(hwnd)
+    for cls in ("RichEditD2DPT", "Edit"):
+        for e in win.descendants(control_type="Edit"):
+            if e.element_info.class_name == cls:
+                return e
+    edits = win.descendants(control_type="Edit")
+    if edits:
+        return edits[0]
+    raise RuntimeError("Notepad edit control not found (is hwnd a Notepad window?)")
+
+
+def notepad_set_content(d, hwnd: int, text: str, append: bool = False) -> Dict[str, Any]:
+    """Replace (or append to) the text of an open Notepad window via UIA ValuePattern, in the background."""
+    desired = (lambda: (_find_notepad_edit(hwnd).get_value() or "") + text)() if append else text
+
+    def _ok(ctx):
+        try:
+            return _find_notepad_edit(hwnd).get_value() == desired
+        except Exception:
+            return False
+
+    return d.run(
+        hwnd, "set_text",
+        target={"type": "Edit", "index": 0},
+        value=desired,
+        expect={"kind": "custom_callable", "fn": _ok},
+        strategies=["uia_valuepattern"],
+        settle=0.4,
+        tag="notepad_set",
+    )
+
+
+def _send_chord(hwnd: int, mods, vk: int) -> None:
+    sc = lambda k: (user32.MapVirtualKeyW(k, 0) & 0xFF)
+    for m in mods:
+        win32gui.PostMessage(hwnd, 0x0100, m, 1 | (sc(m) << 16))
+        time.sleep(0.02)
+    win32gui.PostMessage(hwnd, 0x0100, vk, 1 | (sc(vk) << 16))
+    time.sleep(0.03)
+    win32gui.PostMessage(hwnd, 0x0101, vk, (sc(vk) << 16) | 0xC0000001)
+    for m in reversed(mods):
+        win32gui.PostMessage(hwnd, 0x0101, m, (sc(m) << 16) | 0xC0000001)
+
+
+def notepad_save_to(d, hwnd: int, path: str, overwrite: bool = True) -> Dict[str, Any]:
+    """Save an open Notepad window to an absolute `path` using the Save As dialog via background messages.
+
+    Note: Some sandboxed UWP Notepad builds ignore Ctrl+Shift+S posted while unfocused; in that case
+    this recipe reports ok=False clearly rather than falling back to physical input silently.
+    """
+    from ..core import list_windows
+
+    path = os.path.abspath(path)
+    _send_chord(hwnd, [0x11, 0x10], ord("S"))  # Ctrl+Shift+S
+    time.sleep(1.8)
+
+    # Find the Save As dialog (Win32 common dialog #32770, or Win11 modern save dialog)
+    dlg_hwnd = None
+    for w in list_windows():
+        if w["class"] == "#32770" and any(k in w["title"] for k in ("另存为", "Save As")):
+            dlg_hwnd = w["hwnd"]
+            break
+    if dlg_hwnd is None:
+        return {
+            "ok": False,
+            "error": "Save As dialog did not appear within 1.8s (this Notepad build may ignore background Ctrl+Shift+S). "
+                     "You can set content with notepad_set_content and write the file via filesystem tools instead.",
+            "path": path,
+        }
+
+    try:
+        win = uia_window(dlg_hwnd)
+        boxes = win.descendants(control_type="ComboBox")
+        target_el = None
+        for e in boxes:
+            nm = e.element_info.name or ""
+            if "文件" in nm or "File" in nm:
+                target_el = e
+                break
+        if target_el is None:
+            edits = win.descendants(control_type="Edit")
+            target_el = edits[-1] if edits else (boxes[-1] if boxes else None)
+        if target_el is None:
+            raise RuntimeError("File name input not found in Save As dialog")
+        target_el.iface_value.SetValue(path)
+        time.sleep(0.25)
+        post_key(dlg_hwnd, 0x0D, target="main_and_children")
+        time.sleep(1.5)
+
+        # Overwrite confirmation if present
+        for w in list_windows():
+            if w["class"] == "#32770" and any(k in w["title"] for k in ("确认另存为", "Confirm Save As")):
+                try:
+                    b = uia_find(w["hwnd"], {"name": "是", "type": "Button"})
+                    b.iface_invoke.Invoke()
+                except Exception:
+                    post_key(w["hwnd"], 0x0D, target="main_and_children")
+                time.sleep(0.8)
+
+        ok = os.path.exists(path)
+        return {"ok": ok, "saved_path": path, "exists_on_disk": ok}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "path": path}

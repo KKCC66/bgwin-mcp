@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bgwin": {
+      "command": "uvx",
+      "args": ["bgwin-mcp"],
+      "env": {
+        "BGWIN_ALLOW_FOREGROUND": "0"
+      }
+    }
+  }
+}
