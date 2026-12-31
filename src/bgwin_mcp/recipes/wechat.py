@@ -20,22 +20,21 @@ from ..core import post_key
 
 
 def _find_chat_input(hwnd: int):
-    from ..core import uia_window
-    win = uia_window(hwnd)
-    edits = [e for e in win.descendants(control_type="Edit") if e.element_info.automation_id == "chat_input_field"]
-    if not edits:
+    from ..core import uia_find
+    el = uia_find(hwnd, {"type": "Edit", "aid": "chat_input_field"})
+    if el is None:
         raise RuntimeError("WeChat chat_input_field not found. Open a chat first (or check WeChat window class/version).")
-    return edits[0]
+    return el
 
 
 def _has_message_in_list(hwnd: int, text: str) -> bool:
     from ..core import uia_window
     try:
-        win = uia_window(hwnd)
-        lsts = [l for l in win.descendants(control_type="List") if l.element_info.automation_id == "chat_message_list"]
-        if not lsts:
+        from ..core import uia_find
+        lst = uia_find(hwnd, {"type": "List", "aid": "chat_message_list"})
+        if lst is None:
             return False
-        items = lsts[0].children(control_type="ListItem")
+        items = lst.children(control_type="ListItem")
         return any(text in (it.element_info.name or "") for it in items[-6:])
     except Exception:
         return False
@@ -128,6 +127,7 @@ def wechat_send_current(d, hwnd: int, text: str, expected_chat: Optional[str] = 
         strategies=["post_key_both"],
         settle=1.4,
         verify_timeout=3.0,
+        allow_foreground=allow_foreground,
         on_expect_failure="poll",  # never double-send Enter on timeout!
         tag="wechat_enter",
     )

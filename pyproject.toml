@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bgwin-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "Background-first Windows GUI automation MCP server — controls apps without stealing your mouse or focus."
 readme = "README.md"
 requires-python = ">=3.10"

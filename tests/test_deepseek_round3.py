@@ -66,6 +66,7 @@ def test_run_recipe_allow_foreground_kwarg_never_causes_typeerror():
 
     # Patch d.run so recipe doesn't touch a real window (since recipe calls d.run internally)
     fake_d = mock.MagicMock()
+    fake_d._recipes = {"notepad_set_content": notepad_set_content}
     fake_d.run.return_value = {"ok": True, "verified": True}
     fake_d.recipe.side_effect = lambda name, hwnd, **kw: notepad_set_content(fake_d, hwnd, **kw)
     fake_d.allow_foreground = False

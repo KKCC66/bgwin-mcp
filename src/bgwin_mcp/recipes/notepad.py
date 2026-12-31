@@ -12,14 +12,11 @@ from ..core import post_key, uia_find, uia_window, user32
 
 
 def _find_notepad_edit(hwnd: int):
-    win = uia_window(hwnd)
-    for cls in ("RichEditD2DPT", "Edit"):
-        for e in win.descendants(control_type="Edit"):
-            if e.element_info.class_name == cls:
-                return e
-    edits = win.descendants(control_type="Edit")
-    if edits:
-        return edits[0]
+    from ..core import uia_find
+    # First Edit via native FindAll; Win11 Notepad's RichEditD2DPT is the first Edit in its UIA subtree.
+    el = uia_find(hwnd, {"type": "Edit"})
+    if el is not None:
+        return el
     raise RuntimeError("Notepad edit control not found (is hwnd a Notepad window?)")
 
 

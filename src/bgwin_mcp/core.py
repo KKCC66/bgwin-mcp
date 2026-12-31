@@ -53,8 +53,13 @@ DEFAULT_SENSITIVE_PATTERNS = [
 EXTRA_SENSITIVE = [s.strip().lower() for s in os.environ.get("BGWIN_EXTRA_SENSITIVE_TITLES", "").split(";") if s.strip()]
 
 
-def is_sensitive_window(hwnd: int) -> bool:
-    if os.environ.get("BGWIN_ALLOW_SENSITIVE_CAPTURE", "0").strip().lower() in ("1", "true", "yes"):
+def is_sensitive_window(hwnd: int, ignore_override: bool = False) -> bool:
+    if not ignore_override and os.environ.get("BGWIN_ALLOW_SENSITIVE_CAPTURE", "0").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        if not win32gui.IsWindow(hwnd):
+            return False
+    except Exception:
         return False
     title = win32gui.GetWindowText(hwnd).lower()
     patterns = DEFAULT_SENSITIVE_PATTERNS + EXTRA_SENSITIVE
@@ -450,7 +455,8 @@ def uia_list_controls(hwnd: int, max_items: int = 300, include_truncation_flag: 
     """Return a compact list of UIA controls. Uses native UIA property filtering where possible so it doesn't
     build Python wrappers for thousands of layout panes in Chromium/IDE trees."""
     if is_sensitive_window(hwnd):
-        return [{"blocked": True, "reason": "Window title matches sensitive/credential filter (BGWIN)."}]
+        blocked_list = [{"blocked": True, "reason": "Window title matches sensitive/credential filter (BGWIN)."}]
+        return (blocked_list, False) if include_truncation_flag else blocked_list
     out: List[Dict[str, Any]] = []
     truncated = False
     try:
@@ -493,7 +499,7 @@ def uia_list_controls(hwnd: int, max_items: int = 300, include_truncation_flag: 
                     except Exception:
                         val = None
                 out.append({
-                    "index": processed - 1,
+                    "tree_order": processed - 1,
                     "type": ct,
                     "name": nm[:120],
                     "aid": aid,
@@ -578,7 +584,7 @@ def som_screenshot(hwnd: int, out_path: str, max_marks: int = 150, interactive_o
         draw.text((bx + 5, by + 1), label, fill=(255, 255, 255), font=font)
         marks.append({"mark": mark_id, "type": c["type"], "name": c["name"], "aid": c["aid"],
                       "img_rect": [int(x1), int(y1), int(x2), int(y2)],
-                      "uia_index": c["index"]})
+                      "tree_order": c["tree_order"]})
         if len(marks) >= max_marks:
             break
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -951,36 +957,32 @@ class BackgroundDesktop:
             raise ValueError(f"Unsupported action {action!r}; choose from {list(builders)}")
         import threading
         fg_seen = {int(fg0): time.time() - t0}  # hwnd -> first seen offset (s)
+        stop_event = threading.Event()
+
+        # Build strategy list BEFORE starting the sampler thread (so parameter errors like click without x/y
+        # raise cleanly without ever spawning a background thread).
+        all_strats = builders[action](hwnd, p)
+        if strategies:
+            byname = {k: v for k, v in all_strats}
+            all_strats = [(nm, byname[nm]) for nm in strategies if nm in byname]
 
         def _sample_loop():
-            end = t0 + 120
-            while not stop_event.is_set() and time.time() < end:
+            while not stop_event.is_set():
                 try:
                     cur = int(win32gui.GetForegroundWindow() or 0)
                     if cur and cur not in fg_seen:
                         fg_seen[cur] = round(time.time() - t0, 3)
                 except Exception:
                     pass
-                time.sleep(0.04)
+                stop_event.wait(0.04)
 
-        stop_event = threading.Event()
         sampler = threading.Thread(target=_sample_loop, daemon=True)
         sampler.start()
-
-        all_strats = builders[action](hwnd, p)
-        if strategies:
-            byname = {k: v for k, v in all_strats}
-            all_strats = [(nm, byname[nm]) for nm in strategies if nm in byname]
 
         def _fg_now():
             return win32gui.GetForegroundWindow()
 
         def _result(ok, verified, strategy_used, attempts):
-            try:
-                stop_event.set()
-                sampler.join(timeout=0.2)
-            except Exception:
-                pass
             fg1 = _fg_now()
             try:
                 fg1_int = int(fg1 or 0)
@@ -998,18 +1000,34 @@ class BackgroundDesktop:
                 "strategy_used": strategy_used,
                 "attempts": attempts,
                 "fg_changed": bool(fg1 != fg0 or transient),
-                "fg_after": win32gui.GetWindowText(fg1),
-                "fg_after_hwnd": int(fg1),
+                "fg_after": _redact_fg_title(fg1),
+                "fg_after_hwnd": int(fg1) if fg1 is not None else 0,
                 "fg_windows_seen": [
-                    {"hwnd": h, "title": win32gui.GetWindowText(h) if win32gui.IsWindow(h) else "<closed>", "offset_s": fg_seen[h]}
+                    {"hwnd": h, "title": _redact_fg_title(h), "offset_s": fg_seen[h]}
                     for h in sorted(fg_seen, key=lambda k: fg_seen[k]) if h != int(fg0 or 0)
                 ],
                 "elapsed_s": round(time.time() - t0, 2),
                 "note": None if has_expect else "NOT VERIFIED — no 'expect' condition was provided: 'ok' only means the message was sent without error, NOT that it took effect.",
             }
 
+        def _redact_fg_title(h) -> str:
+            try:
+                if h and is_sensitive_window(int(h), ignore_override=True):
+                    return "<sensitive window redacted>"
+                if not h or not win32gui.IsWindow(h):
+                    return "<closed>"
+                return win32gui.GetWindowText(h)
+            except Exception:
+                return "<unknown>"
+
+        try:
+            return self._run_loop(hwnd, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result)
+        finally:
+            stop_event.set()
+            sampler.join(timeout=0.3)
+
+    def _run_loop(self, hwnd, all_strats, expect, has_expect, settle, verify_timeout, on_expect_failure, label, before_png, _result):
         attempts = []
-        side_effect_fired = False  # True once a strategy executed without raising
         for name, fn in all_strats:
             att: Dict[str, Any] = {"strategy": name}
             try:

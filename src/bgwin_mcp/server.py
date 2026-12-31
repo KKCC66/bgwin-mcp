@@ -59,7 +59,7 @@ def get_agent_guide() -> str:
         ],
         "workflow": [
             "1. Call list_windows() to find the target app window by title or process name (exe) and get its hwnd.",
-            "2. Call inspect_controls(hwnd) to get a compact numbered list of UIA controls (buttons, edits, menus) with names, automation_id ('aid'), and values. Many apps (WeChat, File Explorer, Office, system dialogs) expose rich UIA even while minimized.",
+            "2. Call inspect_controls(hwnd) to get a list of UIA controls with names, automation_id ('aid'), and values (the 'tree_order' field is just display order in the dump — DO NOT pass tree_order as target.index!). Always identify controls in act() by target={'aid': ...} or target={'name': ..., 'type': ...}; use target.index only to pick the Nth match (0-based) of that specific type/name.",
             "3. To fill a text field: call act(hwnd, action='set_text', target={'aid': ...} or {'name': ...}, value=..., expect={'kind': 'value_equals', 'target': ..., 'value': ...}). The runner tries UIA ValuePattern -> WM_SETTEXT -> WM_CHAR automatically and verifies the result.",
             "4. To click a button: call act(hwnd, action='invoke', target={'name': ..., 'type': 'Button'}, expect=...). If UIA Invoke fails or does nothing, it falls back to native HWND click messages.",
             "5. If UIA is empty or custom-drawn (games, DirectX, custom Qt): call get_annotated_screenshot(hwnd) to see numbered boxes on controls, or call get_screenshot(hwnd) and click with act(hwnd, action='click', x=..., y=..., img=True, target_window='child'). Coordinates are in screenshot pixels.",
@@ -196,10 +196,25 @@ def list_recipes() -> str:
 def run_recipe(name: str, hwnd: int, args: Optional[Dict[str, Any]] = None, allow_foreground: bool = False) -> str:
     """Run a built-in recipe by name on a target window hwnd. Pass recipe arguments in args (e.g. for wechat_send_current: {'text': '你好', 'expected_chat': '某群名称'})."""
     ensure_platform()
+    import inspect as _inspect
     args = dict(args or {})
-    # Pass allow_foreground through cleanly (recipes accept optional allow_foreground: Optional[bool] = None).
-    # Master env _allow_fg_default caps whether True can be honored.
-    args["allow_foreground"] = bool(allow_foreground) if _allow_fg_default else (False if allow_foreground else None)
+    # Only inject allow_foreground if this specific recipe actually accepts it (or **kwargs),
+    # so user-defined recipes with simple signatures never crash with TypeError.
+    registry = getattr(_desktop, "_recipes", None)
+    fn = registry.get(name) if isinstance(registry, dict) else None
+    if fn is None and hasattr(_desktop, "recipes") and isinstance(getattr(_desktop, "recipes", None), dict):
+        fn = _desktop.recipes.get(name)
+    if fn is not None and callable(fn):
+        params = _inspect.signature(fn).parameters
+        accepts_kw = ("allow_foreground" in params) or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_kw:
+            # Merge: outer allow_foreground=True wins if master allows; explicit args['allow_foreground'] respected otherwise.
+            merged = args.get("allow_foreground")
+            if allow_foreground is True:
+                merged = True
+            if not _allow_fg_default and merged:
+                merged = False  # master env lock caps physical input
+            args["allow_foreground"] = merged
     try:
         res = _desktop.recipe(name, hwnd, **args)
         return _j(res)

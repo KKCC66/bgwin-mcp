@@ -140,7 +140,7 @@ Yes. By default tools return JSON text. Calling `get_agent_guide()` teaches mode
 |---|---|
 | `get_agent_guide` | Returns recommended workflow and rules (models should call this once per session). |
 | `list_windows` | Lists visible top-level windows with `hwnd`, `pid`, `exe`, `class`, `rect`, `minimized`, `topmost`. Filterable by `title_contains` / `exe_contains`. |
-| `inspect_controls` | Compact JSON list of UIA controls inside a window (works while minimized/occluded). |
+| `inspect_controls` | Dict `{controls, count, truncated}` of UIA controls (works while minimized/occluded). Each item has `name`, `aid`, `type`, `value`, `rect`, and `tree_order` (dump position — **do not** pass `tree_order` as `target.index`; use `aid`/`name` or the 0-based match index). |
 | `get_screenshot` | Window capture via `PrintWindow` (works even when covered by other windows). |
 | `get_annotated_screenshot` | Set-of-Marks image with numbered boxes on interactive controls + legend JSON for vision models. |
 | `act` | Verified action runner: `invoke`, `set_text`, `type_text`, `click` (screenshot coords), `key` (VK codes). Automatic strategy fallback + `expect` verification. |
@@ -213,6 +213,15 @@ Being explicit so you pick the right tool for your job:
 
 ## Changelog
 
+### 0.2.1
+- `run_recipe` only injects `allow_foreground` when the target recipe signature accepts it (user-defined recipes with simple args never raise `TypeError`), and respects explicit `args['allow_foreground']`.
+- Privacy: foreground window titles in `fg_after` / `fg_windows_seen` are redacted to `<sensitive window redacted>` when they match sensitive keywords (password managers, banking).
+- Reliability: focus sampler thread always cleaned up in `finally`, and started AFTER validating action parameters.
+- `inspect_controls` field `index` renamed to `tree_order` (0.2.0 used `index` which collided semantically with `target.index`) and documented clearly in `get_agent_guide`.
+- Consistent tuple return for `uia_list_controls(..., include_truncation_flag=True)` on sensitive windows; built-in WeChat/Notepad recipes use native `uia_find`; removed duplicate README changelog heading.
+
+### 0.2.0
+
 ### 0.2.0
 - Fix `run_recipe(..., allow_foreground=True)` raising `TypeError` (recipes now accept optional `allow_foreground`; master env lock still caps it).
 - Fix `get_screenshot` success text falsely claiming PrintWindow when a screen-grab fallback ran.
@@ -223,7 +232,6 @@ Being explicit so you pick the right tool for your job:
 
 ### 0.1.2
 
-### 0.1.2
 - Fix `QueryFullProcessImageNameW` DLL: it lives in `kernel32.dll` (was mistakenly on `user32`, silently falling back every time).
 - Fix `list_windows(limit=...)` crash: `EnumWindows` callbacks returning `False` raised `pywintypes.error(127)` in pywin32; callbacks now always return `True` and skip appending once at limit.
 - Fix MCP `allow_foreground=False` override when `BGWIN_ALLOW_FOREGROUND=1`: `False` now reaches `run` unchanged, and the server never mutates shared `_desktop.allow_foreground` state (no race conditions).
