@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 import win32con
 import win32gui
 
-from ..core import post_key
+from ..core import post_key, read_uia_control_text
 
 
 def _find_chat_input(hwnd: int):
@@ -42,7 +42,7 @@ def _has_message_in_list(hwnd: int, text: str) -> bool:
 
 def _read_input(hwnd: int) -> Optional[str]:
     try:
-        return _find_chat_input(hwnd).get_value()
+        return read_uia_control_text(_find_chat_input(hwnd))
     except Exception:
         return None
 

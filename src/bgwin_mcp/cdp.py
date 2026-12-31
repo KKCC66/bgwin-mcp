@@ -22,6 +22,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 import requests
+import win32gui
+import win32process
 from websockets.sync.client import connect
 
 DEFAULT_CDP_URLS = os.environ.get("BGWIN_CDP_URLS", "http://127.0.0.1:9222,http://127.0.0.1:9223").split(",")
@@ -497,23 +499,47 @@ class CdpSession:
 
     def select_option(self, value: Optional[str] = None, label: Optional[str] = None, index: Optional[int] = None,
                       ref: Optional[str] = None, selector: Optional[str] = None) -> Dict[str, Any]:
+        """Select <select> option via CDP Input.dispatchKeyEvent (trusted input & change events, isTrusted=true),
+        without clicking open a native dropdown popup window."""
         loc = self._locator_js(ref=ref, selector=selector)
         self._get_element_box(loc, wait_timeout=5.0)
-        expr = (
+        # Inspect options in page first (read-only)
+        info = self.evaluate(
             "(() => { const el = (" + loc + ");"
             "if (!el || el.tagName.toLowerCase() !== 'select') return {ok: false, error: 'target element is not a <select>'};"
-            "let opt = null;"
-            + (f"opt = Array.from(el.options).find(o => o.value === {json.dumps(value)});" if value is not None else "")
-            + (f"if (!opt) opt = Array.from(el.options).find(o => (o.textContent || '').trim().includes({json.dumps(label)}));" if label is not None else "")
-            + (f"if (!opt) opt = el.options[{int(index)}];" if index is not None else "")
-            + "if (!opt) return {ok: false, error: 'option not found'};"
-            "el.value = opt.value;"
-            "el.dispatchEvent(new Event('input', {bubbles: true}));"
-            "el.dispatchEvent(new Event('change', {bubbles: true}));"
-            "return {ok: true, selected_value: el.value, selected_text: opt.textContent.trim()};"
+            "return {cur: el.selectedIndex, opts: Array.from(el.options).map(o => ({value: o.value, text: (o.textContent || '').trim()}))};"
             "})()"
         )
-        return self.evaluate(expr)
+        if not info.get("ok", True):
+            return info
+        opts = info.get("opts", [])
+        target_idx = None
+        if value is not None:
+            target_idx = next((i for i, o in enumerate(opts) if o["value"] == str(value)), None)
+        if target_idx is None and label is not None:
+            target_idx = next((i for i, o in enumerate(opts) if o["text"] == str(label)), None)
+            if target_idx is None:
+                target_idx = next((i for i, o in enumerate(opts) if str(label) in o["text"]), None)
+        if target_idx is None and index is not None:
+            if 0 <= int(index) < len(opts):
+                target_idx = int(index)
+        if target_idx is None:
+            return {"ok": False, "error": f"option not found (value={value!r}, label={label!r}, index={index!r})", "options": opts}
+
+        # Focus the <select> element in the page via DOM focus() (does NOT activate OS window, does NOT open popup),
+        # then send Home + ArrowDown*N via CDP Input domain to select with isTrusted=true events.
+        self.evaluate(f"(() => {{ const el = ({loc}); if (el) el.focus(); return !!el; }})()")
+        def _press(vk, key, code):
+            self.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk})
+
+        _press(36, "Home", "Home")
+        for _ in range(target_idx):
+            _press(40, "ArrowDown", "ArrowDown")
+        time.sleep(0.25)
+        cur = self.evaluate(f"(() => {{ const el = ({loc}); return {{value: el.value, text: (el.selectedOptions[0] && el.selectedOptions[0].textContent || '').trim()}}; }})()")
+        return {"ok": cur.get("value") == opts[target_idx]["value"], "method": "cdp_trusted_keys_select",
+                "selected_value": cur.get("value"), "selected_text": cur.get("text")}
 
     def hover(self, ref: Optional[str] = None, selector: Optional[str] = None, text_contains: Optional[str] = None) -> Dict[str, Any]:
         loc = self._locator_js(ref, selector, text_contains)
@@ -551,6 +577,63 @@ class CdpSession:
         return {"ok": True, "method": "DOM.setFileInputFiles_no_dialog", "files": abs_files, "files_attached": cnt}
 
 
+def _find_browser_hwnds_for_url(cdp_url: str) -> List[int]:
+    """Find top-level browser HWNDs belonging to the browser instance hosting cdp_url."""
+    try:
+        from urllib.parse import urlparse
+        import win32process
+        u = urlparse(cdp_url if cdp_url.startswith("http") else "http://" + cdp_url)
+        port = u.port
+        if not port:
+            return []
+        # Find msedge.exe/chrome.exe processes whose command line has --remote-debugging-port=<port> (or child of them)
+        ps = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"Get-CimInstance Win32_Process | Where-Object {{ ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and $_.CommandLine -like '*--remote-debugging-port={port}*' }} | Select-Object -ExpandProperty ProcessId"],
+            capture_output=True, text=True, timeout=6, creationflags=0x08000000
+        )
+        parent_pids = {int(x) for x in ps.stdout.split() if x.strip().isdigit()}
+        # collect children too
+        if parent_pids:
+            ps2 = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe' } | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"],
+                capture_output=True, text=True, timeout=6, creationflags=0x08000000
+            )
+            try:
+                arr = json.loads(ps2.stdout or "[]")
+                if isinstance(arr, dict):
+                    arr = [arr]
+                for row in arr:
+                    if row.get("ParentProcessId") in parent_pids:
+                        parent_pids.add(row["ProcessId"])
+            except Exception:
+                pass
+        hwnds = []
+        def cb(h, _):
+            _, p = win32process.GetWindowThreadProcessId(h)
+            if p in parent_pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1" and win32gui.GetWindowText(h):
+                hwnds.append(h)
+            return True
+        win32gui.EnumWindows(cb, None)
+        return hwnds
+    except Exception:
+        return []
+
+
+def push_window_minimized_no_activate(hwnd: int) -> bool:
+    """Put window into minimized state WITHOUT activating it (SW_SHOWMINNOACTIVE=7)."""
+    import win32con
+    try:
+        if win32gui.IsIconic(hwnd):
+            return False
+        # If currently foreground, use SW_MINIMIZE; if not foreground, SW_SHOWMINNOACTIVE never activates it
+        win32gui.ShowWindow(hwnd, 7)
+        return bool(win32gui.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
 def create_background_tab(url: str, cdp_url: Optional[str] = None) -> Dict[str, Any]:
     """Create a new tab via Target.createTarget(background=True) — never focuses or activates any window."""
     browsers = discover_cdp_browsers(cdp_url)
@@ -577,26 +660,64 @@ def create_background_tab(url: str, cdp_url: Optional[str] = None) -> Dict[str, 
     return {"ok": True, "target_id": tid, "background": True, "url": url, "cdp_url": b["cdp_url"]}
 
 
-def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blank", headless: bool = False, user_data_dir: Optional[str] = None, minimized: bool = True) -> Dict[str, Any]:
-    """Start an Edge/Chrome instance with a CDP debugging port in the background.
+def _get_descendant_pids_fast(root_pid: int) -> set:
+    """Enumerate process tree descendant PIDs in-process via Toolhelp snapshot (<2ms, no PowerShell)."""
+    import ctypes.wintypes as wt
+    class _PE(ctypes.Structure):
+        _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
+    k32 = ctypes.windll.kernel32
+    pids = {root_pid}
+    entries = []
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return pids
+    try:
+        pe = _PE()
+        pe.dwSize = ctypes.sizeof(_PE)
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                entries.append((pe.th32ProcessID, pe.th32ParentProcessID))
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid in entries:
+            if ppid in pids and pid not in pids:
+                pids.add(pid)
+                changed = True
+    return pids
 
-    Default: --start-minimized so it never pops into the user's face. Uses its own dedicated profile
-    directory (~/.bgwin-mcp/browser-profile) by default so it can run alongside the user's normal browser
-    without disturbing existing windows (Chromium 136+ requires a non-default --user-data-dir for CDP).
+
+def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blank", headless: bool = True, user_data_dir: Optional[str] = None, minimized: bool = True) -> Dict[str, Any]:
+    """Start an Edge/Chrome instance with a CDP debugging port.
+
+    headless=True (DEFAULT, recommended for true background): uses Chromium's new headless engine which creates
+    NO desktop window at all — guaranteed 0% chance of touching foreground focus at any point.
+
+    headless=False (visible window): Windows always briefly assigns foreground focus to newly created top-level
+    windows during process creation (cannot be prevented externally even with STARTUPINFO). We pass
+    STARTUPINFO wShowWindow=SW_SHOWMINNOACTIVE and actively push all descendant windows to SW_SHOWMINNOACTIVE
+    to suppress them, AND report `startup_foreground_touched` truthfully via high-frequency sampling.
     """
     import subprocess
     import socket
 
-    def _free_port(p: int) -> int:
-        if p:
-            return p
+    if port:
+        # use given port if free, else error clearly
+        pass
+    else:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
+            port = s.getsockname()[1]
 
-    port = _free_port(port or 0)
     if not user_data_dir:
-        user_data_dir = os.path.join(os.path.expanduser("~"), ".bgwin-mcp", "browser-profile")
+        user_data_dir = os.path.join(os.path.expanduser("~"), ".bgwin-mcp", "browser-profile" + ("-headless" if headless else ""))
     os.makedirs(user_data_dir, exist_ok=True)
 
     exe = None
@@ -614,18 +735,80 @@ def launch_controlled_browser(port: Optional[int] = None, url: str = "about:blan
 
     args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={user_data_dir}", "--no-first-run", "--no-default-browser-check"]
     if headless:
-        args.append("--headless=new")
-    elif minimized:
-        args.append("--start-minimized")
+        args += ["--headless=new", "--disable-gpu"]
     args.append(url or "about:blank")
 
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    si = subprocess.STARTUPINFO()
+    if minimized and not headless:
+        si.dwFlags = subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+
+    fg_start = win32gui.GetForegroundWindow()
+    fg_during = {fg_start} if fg_start else set()
+    proc = subprocess.Popen(args, startupinfo=si, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
     cdp_url = f"http://127.0.0.1:{port}"
-    for _ in range(50):
-        time.sleep(0.2)
+
+    deadline = time.time() + 10
+    ready_at = None
+    while time.time() < deadline:
+        fg = win32gui.GetForegroundWindow()
+        if fg:
+            fg_during.add(fg)
+        if not headless and minimized:
+            # Suppress any window belonging to root process or its descendants (even empty-title first-frame windows)
+            pids = _get_descendant_pids_fast(proc.pid)
+            def cb(h, _):
+                _, p = __import__("win32process").GetWindowThreadProcessId(h)
+                if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
+                    if not win32gui.IsIconic(h):
+                        win32gui.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE (never activates)
+                return True
+            win32gui.EnumWindows(cb, None)
         try:
             if requests.get(cdp_url + "/json/version", timeout=1).status_code == 200:
-                return {"ok": True, "cdp_url": cdp_url, "port": port, "pid": proc.pid, "user_data_dir": user_data_dir, "headless": headless, "minimized": minimized and not headless}
+                ready_at = time.time()
+                break
         except Exception:
             pass
-    return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}
+        time.sleep(0.03)
+
+    if ready_at is None:
+        return {"ok": False, "error": "browser launched but CDP endpoint did not respond within 10s", "pid": proc.pid}
+
+    minimized_hwnds = set()
+    # Continue watching for 3s after ready to catch delayed first-run/profile windows
+    while time.time() - ready_at < 3.0:
+        fg = win32gui.GetForegroundWindow()
+        if fg:
+            fg_during.add(fg)
+        if not headless and minimized:
+            pids = _get_descendant_pids_fast(proc.pid)
+            import win32process as _wp
+            hwnds = []
+            def cb(h, _):
+                _, p = _wp.GetWindowThreadProcessId(h)
+                if p in pids and win32gui.GetClassName(h) == "Chrome_WidgetWin_1":
+                    hwnds.append(h)
+                return True
+            win32gui.EnumWindows(cb, None)
+            for h in hwnds:
+                if not win32gui.IsIconic(h):
+                    win32gui.ShowWindow(h, 7)
+                if win32gui.IsIconic(h):
+                    minimized_hwnds.add(h)
+        time.sleep(0.03)
+
+    touched = any(h != fg_start for h in fg_during)
+    return {
+        "ok": True, "cdp_url": cdp_url, "port": port, "pid": proc.pid, "user_data_dir": user_data_dir,
+        "headless": headless,
+        "minimized": bool(minimized_hwnds) if (minimized and not headless) else False,
+        "minimized_hwnds": sorted(minimized_hwnds),
+        "startup_foreground_touched": touched,
+        "note": (
+            "Headless mode creates no window — guaranteed zero foreground impact."
+            if headless else
+            ("Visible window suppressed to minimized (SW_SHOWMINNOACTIVE), but Windows briefly assigned it foreground during creation." if touched
+             else "Visible window started minimized without foreground change.")
+        ),
+    }

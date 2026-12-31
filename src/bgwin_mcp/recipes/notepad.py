@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 import win32gui
 
-from ..core import post_key, uia_find, uia_window, user32
+from ..core import post_key, read_uia_control_text, read_uia_control_text, uia_find, uia_window, user32
 
 
 def _find_notepad_edit(hwnd: int):
@@ -23,11 +23,11 @@ def _find_notepad_edit(hwnd: int):
 
 def notepad_set_content(d, hwnd: int, text: str, append: bool = False, allow_foreground: Optional[bool] = None) -> Dict[str, Any]:
     """Replace (or append to) the text of an open Notepad window via UIA ValuePattern, in the background."""
-    desired = (lambda: (_find_notepad_edit(hwnd).get_value() or "") + text)() if append else text
+    desired = (lambda: ((read_uia_control_text(_find_notepad_edit(hwnd)) or '') or "") + text)() if append else text
 
     def _ok(ctx):
         try:
-            return _find_notepad_edit(hwnd).get_value() == desired
+            return (read_uia_control_text(_find_notepad_edit(hwnd)) or '') == desired
         except Exception:
             return False
 

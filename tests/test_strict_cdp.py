@@ -22,24 +22,66 @@ from unittest import mock
 import pytest
 
 
-def _find_edge_or_chrome():
-    candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return None
+# ---------------------------------------------------------------------------
+# 1. strict_background on native windows
+# ---------------------------------------------------------------------------
+
+def test_strict_background_filters_out_activating_strategies(fixture_window):
+    from bgwin_mcp import BackgroundDesktop, core
+
+    d = BackgroundDesktop(allow_foreground=False)
+    called = []
+
+    # Track which strategies actually fire by spying on uia_find for uia_invoke / own_hwnd_bmclick
+    orig_uia_find = core.uia_find
+    def spy_uia_find(hwnd, spec, *a, **kw):
+        return orig_uia_find(hwnd, spec, *a, **kw)
+
+    res = d.run(
+        fixture_window, "invoke",
+        target={"name": "ClickMe", "type": "Button"},
+        expect={"kind": "value_equals", "target": {"type": "Edit"}, "value": "clicked-1"},
+        strategies=["uia_invoke", "own_hwnd_bmclick", "parent_wm_command"],
+        settle=0.2,
+    )
+    # parent_wm_command is the ONLY strategy in our requested list allowed by strict_background
+    assert res["ok"] is True, json.dumps(res, ensure_ascii=False)
+    assert res["strategy_used"] == "parent_wm_command", f"expected parent_wm_command, got {res['strategy_used']}"
+    assert res["fg_changed"] is False
+    assert res["strict_background"] is True
+    assert res["strict_background_violation"] is False
 
 
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def test_strict_background_false_allows_uia_invoke(fixture_window):
+    from bgwin_mcp import BackgroundDesktop
+    d = BackgroundDesktop(allow_foreground=False)
+    # Force strict_background=False with strategies only uia_invoke (may change focus, test runs in isolated context)
+    res = d.run(
+        fixture_window, "invoke",
+        target={"name": "ClickMe", "type": "Button"},
+        strategies=["uia_invoke"],
+        strict_background=False,
+        settle=0.2,
+    )
+    assert res["strategy_used"] == "uia_invoke"
+    assert res["strict_background"] is False
 
+
+def test_strict_background_blocks_browser_windows():
+    from bgwin_mcp import BackgroundDesktop
+    d = BackgroundDesktop(allow_foreground=False)
+    fake_hwnd = 555444
+    with mock.patch("win32gui.IsWindow", return_value=True), \
+         mock.patch("bgwin_mcp.core.win32gui.GetClassName", return_value="Chrome_WidgetWin_1"), \
+         mock.patch("bgwin_mcp.core.is_sensitive_window", return_value=False):
+        res = d.run(fake_hwnd, "click", x=10, y=10)
+    assert res["ok"] is False and res["blocked"] is True and res.get("strict_background_blocked") is True
+    assert "browser" in res["error"].lower() and "cdp" in res["error"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 2. CDP browser tests on an isolated headless browser instance
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 1. strict_background on native windows
@@ -102,43 +144,6 @@ def test_strict_background_blocks_browser_windows():
 # 2. CDP browser tests on an isolated headless browser instance
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(scope="module")
-def headless_cdp():
-    exe = _find_edge_or_chrome()
-    if not exe:
-        pytest.skip("Edge or Chrome not installed for headless CDP test")
-    port = _free_port()
-    tmpdir = tempfile.mkdtemp(prefix="bgwin_cdp_test_")
-    proc = subprocess.Popen(
-        [
-            exe, "--headless=new", f"--remote-debugging-port={port}",
-            f"--user-data-dir={tmpdir}", "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions", "--disable-gpu", "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=0x08000000,  # CREATE_NO_WINDOW
-    )
-    try:
-        import requests
-        ready = False
-        for _ in range(60):
-            time.sleep(0.25)
-            try:
-                if requests.get(f"http://127.0.0.1:{port}/json/version", timeout=1).status_code == 200:
-                    ready = True
-                    break
-            except Exception:
-                pass
-        assert ready, "headless browser CDP endpoint did not start in time"
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def test_cdp_browser_end_to_end_in_true_background(headless_cdp):

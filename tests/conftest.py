@@ -3,6 +3,8 @@
 in a child process with CREATE_NO_WINDOW, run tests against it, then force-terminate in finally.
 """
 import os
+import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,3 +111,66 @@ def fixture_window():
                     os.remove(p)
             except Exception:
                 pass
+
+# ---------------------------------------------------------------------------
+# Shared headless browser fixture (isolated temp profile, CREATE_NO_WINDOW, killed in finally)
+# ---------------------------------------------------------------------------
+
+def _find_edge_or_chrome():
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def headless_cdp():
+    exe = _find_edge_or_chrome()
+    if not exe:
+        pytest.skip("Edge or Chrome not installed for headless CDP test")
+    port = _free_port()
+    tmpdir = tempfile.mkdtemp(prefix="bgwin_cdp_test_")
+    proc = subprocess.Popen(
+        [
+            exe, "--headless=new", f"--remote-debugging-port={port}",
+            f"--user-data-dir={tmpdir}", "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions", "--disable-gpu", "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    try:
+        import requests
+        ready = False
+        for _ in range(60):
+            time.sleep(0.25)
+            try:
+                if requests.get(f"http://127.0.0.1:{port}/json/version", timeout=1).status_code == 200:
+                    ready = True
+                    break
+            except Exception:
+                pass
+        assert ready, "headless browser CDP endpoint did not start in time"
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        # Also kill any child processes of that headless instance
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)

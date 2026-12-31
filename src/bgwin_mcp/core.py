@@ -512,7 +512,7 @@ def uia_list_controls(hwnd: int, max_items: int = 300, include_truncation_flag: 
                     try:
                         if not is_pwd:
                             el = UIAWrapper(UIAElementInfo(raw))
-                            val = el.get_value()
+                            val = read_uia_control_text(el)
                     except Exception:
                         val = None
                 out.append({
@@ -549,6 +549,7 @@ def uia_find(hwnd: int, spec: Optional[Dict[str, Any]] = None, index: int = 0):
     name = spec.get("name")
     aid = spec.get("aid", spec.get("auto_id"))
     idx = spec.get("index", index)
+    cls_filter = spec.get("class_name", spec.get("cls"))
     kw = {"control_type": t} if t else {}
     cands = []
     if aid:
@@ -615,6 +616,62 @@ def som_screenshot(hwnd: int, out_path: str, max_marks: int = 150, interactive_o
 # Expect verification
 # ---------------------------------------------------------------------------
 
+def read_uia_control_text(el) -> Optional[str]:
+    """Read text/value from a pywinauto UIAWrapper safely across pywinauto versions.
+
+    pywinauto 0.6.9 UIAWrapper does NOT have get_value() on many controls (e.g. Win11 Notepad's
+    Document control raises AttributeError). Try in order:
+      1) ValuePattern.CurrentValue
+      2) TextPattern.DocumentRange.GetText(-1) (covers Document / RichEditD2DPT / Notepad Win11)
+      3) WM_GETTEXT via SendMessageW on control's native HWND
+      4) element_info.name
+    """
+    # Check password field fail-closed: if IsPassword query itself fails, refuse to read text at all.
+    try:
+        if bool(el.element_info.element.CurrentIsPassword):
+            return None
+    except Exception:
+        return None
+
+    # 1) ValuePattern
+    try:
+        v = el.iface_value.CurrentValue
+        if v is not None:
+            return str(v)
+    except Exception:
+        pass
+
+    # 2) TextPattern (Notepad Win11 Document / RichEditD2DPT)
+    try:
+        dr = el.iface_text.DocumentRange
+        t = dr.GetText(-1)
+        if t is not None:
+            return str(t)
+    except Exception:
+        pass
+
+    # 3) WM_GETTEXT on native handle
+    ch = None
+    try:
+        ch = el.element_info.handle
+    except Exception:
+        ch = None
+    if ch:
+        try:
+            n = int(user32.SendMessageW(ch, 0x000E, 0, 0))  # WM_GETTEXTLENGTH
+            if n >= 0 and n < 10_000_000:
+                buf = ctypes.create_unicode_buffer(n + 4)
+                user32.SendMessageW(ch, 0x000D, n + 1, ctypes.addressof(buf))
+                return buf.raw.decode("utf-16-le", errors="ignore").split("\x00")[0]
+        except Exception:
+            pass
+
+    try:
+        return el.element_info.name or ""
+    except Exception:
+        return None
+
+
 def _read_control_value(hwnd: int, target_spec: Optional[Dict[str, Any]]) -> Optional[str]:
     # Block reading from sensitive-titled windows unless explicitly allowed by env
     if is_sensitive_window(hwnd):
@@ -628,19 +685,8 @@ def _read_control_value(hwnd: int, target_spec: Optional[Dict[str, Any]]) -> Opt
         return buf.raw.decode("utf-16-le", errors="ignore").split("\x00")[0]
     try:
         el = uia_find(hwnd, target_spec)
-        # Fail-CLOSED password check: if CurrentIsPassword query throws, treat as password and return None.
-        is_pwd = True
-        try:
-            is_pwd = bool(el.element_info.element.CurrentIsPassword)
-        except Exception:
-            is_pwd = True
-        if is_pwd:
-            return None
-        v = el.get_value()
-        if v is not None:
-            return v
-        return el.element_info.name or ""
-    except Exception as e:
+        return read_uia_control_text(el)
+    except Exception:
         return None
 
 

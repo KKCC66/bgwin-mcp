@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import time
+import win32gui
 from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -258,8 +259,21 @@ def browser_new_tab(url: str, cdp_url: Optional[str] = None) -> str:
     """Open a NEW background tab via CDP Target.createTarget(background=True). Guaranteed NOT to bring the browser window to the foreground or switch your active tab."""
     ensure_platform()
     from .cdp import create_background_tab
+    from .cdp import _find_browser_hwnds_for_url, push_window_minimized_no_activate
+    tracked = _find_browser_hwnds_for_url(cdp_url) if cdp_url else []
+    was_min = {h: bool(win32gui.IsIconic(h)) for h in tracked}
+    fg0 = win32gui.GetForegroundWindow()
     try:
-        return _j(create_background_tab(url, cdp_url=cdp_url))
+        res = create_background_tab(url, cdp_url=cdp_url)
+        # If any window that was minimized got un-minimized by Chromium during this call, push it back WITHOUT activating
+        re_minimized = []
+        for h, m in was_min.items():
+            if m and win32gui.IsWindow(h) and not win32gui.IsIconic(h):
+                if push_window_minimized_no_activate(h):
+                    re_minimized.append(h)
+        res["fg_changed"] = (win32gui.GetForegroundWindow() != fg0)
+        res["minimized_windows_kept"] = True if not re_minimized else f"re-minimized_hwnds:{re_minimized}"
+        return _j(res)
     except Exception as e:
         return _j({"ok": False, "error": str(e)})
 
@@ -282,11 +296,12 @@ def browser_snapshot(target_id: Optional[str] = None, match_url: Optional[str] =
 
 
 @mcp.tool()
-def browser_launch_browser(port: int = 0, url: str = "about:blank", headless: bool = False, minimized: bool = True, user_data_dir: Optional[str] = None) -> str:
+def browser_launch_browser(port: int = 0, url: str = "about:blank", headless: bool = True, minimized: bool = True, user_data_dir: Optional[str] = None) -> str:
     """Start a dedicated Edge/Chrome browser instance WITH CDP debugging enabled so browser_* tools can connect to it.
     Use when the user's current browser was not started with --remote-debugging-port.
-    By default starts minimized (or headless if headless=True) using its own persistent profile directory (~/.bgwin-mcp/browser-profile),
-    so it never pops windows or disturbs the user's existing browser. Returns cdp_url to pass to browser_act/browser_snapshot."""
+    headless=True (DEFAULT) creates NO window — guaranteed zero foreground change (best for true background).
+    headless=False opens a real minimized window (Windows always briefly assigns focus on window creation; result reports
+    `startup_foreground_touched` honestly so you can tell whether a brief flash occurred). Returns cdp_url for browser_* tools."""
     ensure_platform()
     from .cdp import launch_controlled_browser
     try:
@@ -326,8 +341,16 @@ def browser_act(action: str, target_id: Optional[str] = None, match_url: Optiona
     from .cdp import CdpSession
     import win32gui as _wg
     try:
+        from .cdp import _find_browser_hwnds_for_url, push_window_minimized_no_activate
+        fg0 = _wg.GetForegroundWindow()
+        # Determine cdp_url if None (via CdpSession resolution after open); track minimized windows before action
+        tracked_hwnds = _find_browser_hwnds_for_url(cdp_url) if cdp_url else []
+        min_state_before = {h: bool(_wg.IsIconic(h)) for h in tracked_hwnds}
+        min_ever_lost = False
         with CdpSession(target_id=target_id, cdp_url=cdp_url, match_url=match_url, match_title=match_title) as s:
-            fg0 = _wg.GetForegroundWindow()
+            if not cdp_url:
+                tracked_hwnds = _find_browser_hwnds_for_url(s.cdp_url)
+                min_state_before = {h: bool(_wg.IsIconic(h)) for h in tracked_hwnds}
             if action == "navigate":
                 if not url:
                     return _j({"ok": False, "error": "navigate requires url"})
@@ -363,8 +386,22 @@ def browser_act(action: str, target_id: Optional[str] = None, match_url: Optiona
                 res["fg_changed"] = False
                 return _j(res)
 
+            # Detect if a previously-minimized browser window got un-minimized by this action, restore it non-activating
+            re_min = []
+            for h, m in min_state_before.items():
+                if m and _wg.IsWindow(h):
+                    if not _wg.IsIconic(h):
+                        min_ever_lost = True
+                        if push_window_minimized_no_activate(h):
+                            re_min.append(h)
+            res["minimized_restored_to_tray"] = re_min
+
             # Page transitions (form submit / navigation) can happen asynchronously; give readyState a moment
             time.sleep(0.3)
+            for h, m in min_state_before.items():
+                if m and _wg.IsWindow(h) and not _wg.IsIconic(h):
+                    min_ever_lost = True
+                    push_window_minimized_no_activate(h)
             try:
                 res["current"] = s.get_info()
             except Exception:
@@ -393,7 +430,9 @@ def browser_act(action: str, target_id: Optional[str] = None, match_url: Optiona
                 res["ok"] = all_ok
             else:
                 res["verified"] = False
-            res["fg_changed"] = (_wg.GetForegroundWindow() != fg0)
+            fg1 = _wg.GetForegroundWindow()
+            res["fg_changed"] = (fg1 != fg0)
+            res["minimized_kept"] = all(_wg.IsIconic(h) for h, m in min_state_before.items() if m and _wg.IsWindow(h))
             res["method_detail"] = res.get("method")
             res["method"] = "cdp_background_no_focus"
             return _j(res)
